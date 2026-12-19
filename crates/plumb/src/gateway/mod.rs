@@ -1,5 +1,9 @@
 //! Model access: the only way out of plumb, and it leads only to sluice's trusted edge.
 
+mod access;
+
+pub use self::access::ModelAccess;
+
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -20,6 +24,21 @@ pub enum Step {
     Embed,
 }
 
+impl Step {
+    /// The step's key in the configuration's `models`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Triage => "triage",
+            Self::Context => "context",
+            Self::Propose => "propose",
+            Self::Verify => "verify",
+            Self::Classify => "classify",
+            Self::Critic => "critic",
+            Self::Embed => "embed",
+        }
+    }
+}
+
 /// A limit a job can reach (REVIEW-LIMITS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
@@ -27,6 +46,24 @@ pub enum Limit {
     Steps,
     WallClock,
     Spend,
+}
+
+impl Limit {
+    /// The contract's name for the limit (`limitsReached`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tokens => "tokens",
+            Self::Steps => "steps",
+            Self::WallClock => "wallClock",
+            Self::Spend => "spend",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Tokens, Self::Steps, Self::WallClock, Self::Spend]
+            .into_iter()
+            .find(|l| l.as_str() == text)
+    }
 }
 
 /// The limits of the job a model request belongs to.
@@ -82,8 +119,12 @@ pub enum ModelError {
         code: String,
         cause: String,
     },
-    #[error("{0} is not implemented yet")]
-    NotImplemented(&'static str),
+    #[error("no sluice team pays for profile {0} in this project")]
+    NoPayingTeam(String),
+    #[error("sluice's trusted edge cannot be reached: {0}")]
+    Unreachable(String),
+    #[error("{0}")]
+    Failed(String),
 }
 
 impl ModelError {
@@ -95,7 +136,9 @@ impl ModelError {
             Self::FormatUnsupported(_) => "format_unsupported".into(),
             Self::LimitReached(_) => "limit_reached".into(),
             Self::Sluice { code, .. } => code.clone(),
-            Self::NotImplemented(_) => "not_implemented".into(),
+            Self::NoPayingTeam(_) => "paying_team_unknown".into(),
+            Self::Unreachable(_) => "sluice_unreachable".into(),
+            Self::Failed(_) => "model_access_failed".into(),
         }
     }
 }
@@ -125,17 +168,4 @@ pub struct CallLogEntry {
 pub trait ModelPort: Send + Sync {
     async fn send(&self, request: ModelRequest) -> Result<ModelAnswer, ModelError>;
     async fn call_log(&self, job: &JobId) -> Result<Vec<CallLogEntry>, PortError>;
-}
-
-pub(crate) struct StubModelAccess;
-
-#[async_trait]
-impl ModelPort for StubModelAccess {
-    async fn send(&self, _request: ModelRequest) -> Result<ModelAnswer, ModelError> {
-        Err(ModelError::NotImplemented("ModelPort::send"))
-    }
-
-    async fn call_log(&self, _job: &JobId) -> Result<Vec<CallLogEntry>, PortError> {
-        Err(PortError::NotImplemented("ModelPort::call_log"))
-    }
 }

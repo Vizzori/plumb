@@ -19,11 +19,21 @@ harness = false
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+chrono.workspace = true
+deadpool-postgres.workspace = true
+hex.workspace = true
+hmac.workspace = true
+regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-postgres.workspace = true
 toml.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 cucumber.workspace = true

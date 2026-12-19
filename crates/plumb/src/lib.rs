@@ -7,6 +7,7 @@
 
 pub mod archive;
 pub mod config;
+pub mod contract;
 pub mod daemon;
 pub mod gateway;
 pub mod intake;
@@ -15,4 +16,5 @@ pub mod port;
 pub mod project;
 pub mod review;
 pub mod rules;
+pub mod shared;
 pub mod tuning;

@@ -1,6 +1,6 @@
 # FEAT-1 — the testable design skeleton
 
-Status: **proposal, for review together with the tests.** This is only as much design as the
+Status: **reviewed with the tests; the implementation follows it.** This is only as much design as the
 tests of FEAT-1 need: the seven contexts with their ports, the seams the tests use, and the level
 that runs each scenario. It changes no requirement. The requirements are FEAT-1's documents in
 the family docs (`.loam-docs/features/FEAT-1-precise-advisory-pull-request-review/`); where this
@@ -31,8 +31,8 @@ hands each one the ports of its dependencies; `Daemon::ports()` exists for contr
 
 ### Ports the tests call (contract level)
 
-Only the methods a contract-level scenario needs are declared now; each returns
-`PortError::NotImplemented` in the stub.
+These are the methods a contract-level scenario calls; each port has more, for the contexts
+that depend on it (see each context's `mod.rs`).
 
 | Port | Method | Behaviour point |
 |---|---|---|

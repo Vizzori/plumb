@@ -1,6 +1,10 @@
 //! The replay sample (LEARN-GATE, LEARN-MISSED): stored requests with known outcomes, stratified
 //! by category and size, with every reported miss in it.
 
+use std::collections::BTreeMap;
+
+use crate::shared::rng::Rng;
+
 /// A stored request that a replay may use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRequest {
@@ -48,22 +52,68 @@ pub struct ReplaySample {
     pub requests: Vec<String>,
 }
 
+fn size_bucket(lines: u32) -> u32 {
+    match lines {
+        0..=20 => 0,
+        21..=100 => 1,
+        101..=400 => 2,
+        _ => 3,
+    }
+}
+
 impl ReplaySample {
     /// Draw the sample: stratified by category and size, of the configured size, with the
     /// request of every reported miss always in it.
-    pub fn draw(
-        _parameters: &SampleParameters,
-        _stored: &[StoredRequest],
-        _misses: &[ReportedMiss],
-    ) -> Self {
-        // Stub: draws nothing until the sampler is implemented.
-        Self::default()
+    pub fn draw(p: &SampleParameters, stored: &[StoredRequest], misses: &[ReportedMiss]) -> Self {
+        let mut rng = Rng::seeded(p.seed);
+        let mut strata: BTreeMap<(String, u32), Vec<&StoredRequest>> = BTreeMap::new();
+        for s in stored {
+            strata
+                .entry((s.category.clone(), size_bucket(s.changed_lines)))
+                .or_default()
+                .push(s);
+        }
+        for members in strata.values_mut() {
+            // Shuffle each stratum, then take from every stratum in turn.
+            for i in (1..members.len()).rev() {
+                members.swap(i, rng.below(i + 1));
+            }
+        }
+        let mut requests: Vec<String> = Vec::new();
+        let mut round = 0;
+        while requests.len() < p.size.min(stored.len()) {
+            for members in strata.values() {
+                if let Some(s) = members.get(round)
+                    && requests.len() < p.size
+                    && !requests.contains(&s.request)
+                {
+                    requests.push(s.request.clone());
+                }
+            }
+            round += 1;
+        }
+        for miss in misses {
+            if !requests.contains(&miss.request) {
+                requests.push(miss.request.clone());
+            }
+        }
+        Self { requests }
     }
 }
 
 /// The reported misses a configuration did not find when it replayed their requests: a miss
 /// counts as found only when a returned finding overlaps its file and lines.
-pub fn missed(_misses: &[ReportedMiss], _returned: &[ReturnedLocation]) -> Vec<String> {
-    // Stub: counts nothing until the tally is implemented.
-    Vec::new()
+pub fn missed(misses: &[ReportedMiss], returned: &[ReturnedLocation]) -> Vec<String> {
+    misses
+        .iter()
+        .filter(|m| {
+            !returned.iter().any(|r| {
+                r.request == m.request
+                    && r.path == m.path
+                    && r.start_line <= m.end_line
+                    && m.start_line <= r.end_line
+            })
+        })
+        .map(|m| m.id.clone())
+        .collect()
 }

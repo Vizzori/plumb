@@ -7,9 +7,9 @@ plumb is part of the Vizzori family: [loam](https://github.com/Vizzori/loam) is 
 architecture and requirements as checked files — and plumb is the plumb line that checks what is
 built on it.
 
-> **Status: tests first.** FEAT-1's integration tests and the quality gate exist, against a stub
-> daemon that answers every operation "not implemented"; the implementation comes after a person
-> has reviewed the tests. Nothing is verified or archived.
+> **Status: FEAT-1 implemented, not yet verified or archived.** The review service passes its
+> acceptance suite (91 scenario runs at four levels, see `tests/README.md`) behind the quality
+> gate. Nothing is recorded in the family docs' verification yet, and FEAT-1 is not archived.
 
 ## What plumb is for
 
@@ -42,7 +42,7 @@ evidence says works:
 | Path | What it holds |
 |---|---|
 | `.loam-docs/` (not committed) | The product family's docs repository, [Vizzori/docs](https://github.com/Vizzori/docs), checked out by `scripts/docs-checkout.sh` at a pinned commit. plumb's requirements and architecture live there, in `features/FEAT-1-precise-advisory-pull-request-review/`, governed by loam |
-| `crates/` | The Rust workspace: the `plumb` daemon (a stub until the tests are reviewed) and the black-box integration suite |
+| `crates/` | The Rust workspace: the `plumb` daemon (`plumbd`), one module per bounded context, and the acceptance suite with its test kit |
 | `tests/` | How the integration suite is laid out and run |
 | `scripts/` | Docs checkout and local test helpers |
 | [`research/`](research/) | The November 2026 research on open-source AI code review the requirements rest on: the report (in Russian) and six topic notes |

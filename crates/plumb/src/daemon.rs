@@ -1,18 +1,24 @@
 //! The composition root: builds the contexts from the deployment configuration and wires each
-//! one to the ports of its dependencies.
+//! one to the ports of its dependencies, which point one way (ARCH-PORTS-ONLY): intake to
+//! archive, review, outcomes and rules; tuning to outcomes, archive, review, rules and model
+//! access; outcomes to archive, review, rules and model access; review to archive, rules and
+//! model access.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use tokio::net::TcpListener;
 
-use crate::archive::{ArchivePort, StubArchive};
-use crate::config::DeploymentConfig;
-use crate::gateway::{ModelPort, StubModelAccess};
-use crate::intake;
-use crate::outcomes::{OutcomesPort, StubOutcomes};
-use crate::review::{ReviewPort, StubReview};
-use crate::rules::{RulesPort, StubRules};
+use crate::archive::{Archive, ArchivePort};
+use crate::config::{DeploymentConfig, KeyRole};
+use crate::gateway::{ModelAccess, ModelPort};
+use crate::intake::{self, Dispatcher, Keys};
+use crate::outcomes::{Outcomes, OutcomesPort};
+use crate::project::ProjectRef;
+use crate::review::{Review, ReviewPort};
+use crate::rules::{Registry, RulesPort};
+use crate::tuning::Tuning;
 
 /// The ports of the assembled contexts. The daemon uses them to wire contexts together; the
 /// contract-level tests use them to observe what the HTTP contract does not expose.
@@ -32,17 +38,78 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Build every context from the deployment configuration.
-    pub async fn assemble(_config: DeploymentConfig) -> Result<Self, std::io::Error> {
+    /// Build every context from the deployment configuration and start Tuning's scheduler.
+    pub async fn assemble(config: DeploymentConfig) -> Result<Self, std::io::Error> {
+        let err = |e: String| std::io::Error::other(e);
+        let archive: Arc<dyn ArchivePort> = Arc::new(Archive::open(&config).await.map_err(err)?);
+        let rules: Arc<dyn RulesPort> =
+            Arc::new(Registry::open(&config.stores.rules).await.map_err(err)?);
+        let model: Arc<dyn ModelPort> = Arc::new(ModelAccess::open(&config).await.map_err(err)?);
+        let review: Arc<dyn ReviewPort> = Arc::new(
+            Review::open(
+                &config.stores.review,
+                archive.clone(),
+                rules.clone(),
+                model.clone(),
+            )
+            .await
+            .map_err(err)?,
+        );
+        let outcomes: Arc<dyn OutcomesPort> = Arc::new(
+            Outcomes::open(
+                &config.stores.outcomes,
+                archive.clone(),
+                review.clone(),
+                rules.clone(),
+                model.clone(),
+            )
+            .await
+            .map_err(err)?,
+        );
+        let tuning = Arc::new(
+            Tuning::open(
+                &config.stores.tuning,
+                outcomes.clone(),
+                archive.clone(),
+                review.clone(),
+                rules.clone(),
+                model.clone(),
+            )
+            .await
+            .map_err(err)?,
+        );
+        let mut projects: Vec<ProjectRef> = config
+            .keys
+            .iter()
+            .filter(|k| k.role != KeyRole::Organization)
+            .filter_map(|k| {
+                k.project
+                    .as_ref()
+                    .map(|p| ProjectRef::new(&k.organization, p))
+            })
+            .collect();
+        projects.sort_by(|a, b| (&a.organization, &a.project).cmp(&(&b.organization, &b.project)));
+        projects.dedup();
+        tuning.schedule(
+            Duration::from_secs(config.tuning.sweep_every_seconds),
+            projects,
+        );
+        let dispatcher = Dispatcher {
+            archive: archive.clone(),
+            review: review.clone(),
+            outcomes: outcomes.clone(),
+            rules: rules.clone(),
+        };
+        let router = intake::http::router(Keys::new(config.keys.clone()), dispatcher);
         Ok(Self {
             ports: Ports {
-                archive: Arc::new(StubArchive),
-                review: Arc::new(StubReview),
-                rules: Arc::new(StubRules),
-                outcomes: Arc::new(StubOutcomes),
-                model: Arc::new(StubModelAccess),
+                archive,
+                review,
+                rules,
+                outcomes,
+                model,
             },
-            router: intake::http::router(),
+            router,
         })
     }
 

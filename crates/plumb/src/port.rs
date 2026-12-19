@@ -9,6 +9,15 @@ pub enum PortError {
     Refused { code: String, message: String },
     #[error("no such record for the project")]
     NotFound,
-    #[error("{0} is not implemented yet")]
-    NotImplemented(&'static str),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl PortError {
+    pub fn refused(code: &str, message: impl Into<String>) -> Self {
+        Self::Refused {
+            code: code.to_string(),
+            message: message.into(),
+        }
+    }
 }

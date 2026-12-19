@@ -1,5 +1,11 @@
 //! The replay gate (LEARN-GATE): a new configuration is adopted only when a replay on stored
-//! requests shows it loses no protected finding, adds no miss, and raises the utility.
+//! requests shows it loses no protected finding, adds no miss, and raises the utility —
+//! confirmed addressed, less the weight of dismissed and of missed findings — by at least the
+//! configured amount, with the lower bound of its bootstrap interval above zero.
+
+use std::collections::BTreeSet;
+
+use crate::shared::rng::Rng;
 
 /// A finding's severity, highest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,20 +75,123 @@ pub struct GateDecision {
     pub reason: String,
 }
 
+fn utility(findings: &[ReplayedFinding], missed: usize, p: &GateParameters) -> f64 {
+    let addressed = findings
+        .iter()
+        .filter(|f| f.outcome == KnownOutcome::ConfirmedAddressed)
+        .count() as f64;
+    let dismissed = findings
+        .iter()
+        .filter(|f| f.outcome == KnownOutcome::Dismissed)
+        .count() as f64;
+    addressed - p.dismissed_weight * dismissed - p.missed_weight * missed as f64
+}
+
 /// The replay gate.
 pub struct ReplayGate;
 
 impl ReplayGate {
     /// Decide whether the candidate configuration replaces the active one.
-    pub fn decide(_parameters: &GateParameters, _comparison: &ReplayComparison) -> GateDecision {
-        // Stub: decides nothing and names nothing until the gate is implemented.
+    pub fn decide(p: &GateParameters, comparison: &ReplayComparison) -> GateDecision {
+        let mut extra = Vec::new();
+        let mut lost = Vec::new();
+        let mut lost_protected = Vec::new();
+        let mut new_misses = Vec::new();
+        let mut deltas = Vec::new();
+        for r in &comparison.requests {
+            let active: BTreeSet<&str> = r.active.iter().map(|f| f.id.as_str()).collect();
+            let candidate: BTreeSet<&str> = r.candidate.iter().map(|f| f.id.as_str()).collect();
+            extra.extend(
+                r.candidate
+                    .iter()
+                    .filter(|f| !active.contains(f.id.as_str()))
+                    .map(|f| f.id.clone()),
+            );
+            for f in r
+                .active
+                .iter()
+                .filter(|f| !candidate.contains(f.id.as_str()))
+            {
+                lost.push(f.id.clone());
+                if f.outcome == KnownOutcome::ConfirmedAddressed && f.severity <= p.protect_severity
+                {
+                    lost_protected.push(f.id.clone());
+                }
+            }
+            new_misses.extend(
+                r.missed_by_candidate
+                    .iter()
+                    .filter(|m| !r.missed_by_active.contains(m))
+                    .cloned(),
+            );
+            deltas.push(
+                utility(&r.candidate, r.missed_by_candidate.len(), p)
+                    - utility(&r.active, r.missed_by_active.len(), p),
+            );
+        }
+        let gain: f64 = deltas.iter().sum();
+        let lower = bootstrap_lower_bound(&deltas, p.bootstrap_resamples, p.seed);
+        let (adopt, reason) = if !lost_protected.is_empty() {
+            (
+                false,
+                format!(
+                    "the candidate loses {} confirmed addressed finding(s) at or above the protected severity",
+                    lost_protected.len()
+                ),
+            )
+        } else if !new_misses.is_empty() {
+            (
+                false,
+                format!(
+                    "the candidate misses {} reported defect(s) the active configuration finds",
+                    new_misses.len()
+                ),
+            )
+        } else if gain < p.min_improvement {
+            (
+                false,
+                format!(
+                    "the utility gain {gain:.2} is below the required {}",
+                    p.min_improvement
+                ),
+            )
+        } else if lower <= 0.0 {
+            (
+                false,
+                format!(
+                    "the gain does not hold across the bootstrap: its lower bound is {lower:.2}"
+                ),
+            )
+        } else {
+            (
+                true,
+                format!("the utility rises by {gain:.2}, lower bound {lower:.2}"),
+            )
+        };
         GateDecision {
-            adopt: false,
-            extra_findings: Vec::new(),
-            lost_findings: Vec::new(),
-            utility_gain: 0.0,
-            gain_lower_bound: 0.0,
-            reason: "the replay gate is not implemented yet".into(),
+            adopt,
+            extra_findings: extra,
+            lost_findings: lost,
+            utility_gain: gain,
+            gain_lower_bound: lower,
+            reason,
         }
     }
+}
+
+/// The 2.5th percentile of the total gain over resamples of the requests.
+fn bootstrap_lower_bound(deltas: &[f64], resamples: u32, seed: u64) -> f64 {
+    if deltas.is_empty() {
+        return 0.0;
+    }
+    let mut rng = Rng::seeded(seed);
+    let mut totals: Vec<f64> = (0..resamples.max(1))
+        .map(|_| {
+            (0..deltas.len())
+                .map(|_| deltas[rng.below(deltas.len())])
+                .sum()
+        })
+        .collect();
+    totals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    totals[((totals.len() as f64) * 0.025) as usize]
 }

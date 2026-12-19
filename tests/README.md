@@ -1,8 +1,7 @@
 # plumb's acceptance suite
 
 The suite is FEAT-1's scenarios, run against the daemon. It was written before the
-implementation, for a person to review first; the daemon is a stub until then, so every
-scenario fails, each on an assertion about what plumb answered.
+implementation and reviewed by a person; the implementation was written to make it pass.
 
 ## Layout
 
