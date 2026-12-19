@@ -7,8 +7,9 @@ plumb is part of the Vizzori family: [loam](https://github.com/Vizzori/loam) is 
 architecture and requirements as checked files — and plumb is the plumb line that checks what is
 built on it.
 
-> **Status: requirements only.** No code yet. The first feature, FEAT-1, is written and passes
-> `loam validate`; nothing is implemented, verified or archived.
+> **Status: tests first.** FEAT-1's integration tests and the quality gate exist, against a stub
+> daemon that answers every operation "not implemented"; the implementation comes after a person
+> has reviewed the tests. Nothing is verified or archived.
 
 ## What plumb is for
 
@@ -26,7 +27,8 @@ evidence says works:
 - **A core with a contract.** plumb runs as a daemon with an API. An integrator — a CI job, a bot,
   a platform app — sends it the code and whatever requirements exist, from a tracker ticket to a
   loam or OpenSpec feature, and shows its results. plumb knows no code host, follows no link and
-  publishes nothing; its only way out is the model gateway.
+  publishes nothing; its only way out is sluice, the family's model gateway, and it holds no
+  model provider key.
 - **Each project's own rules.** Rules come in layers — built-in core, organization packs, project,
   path scopes, learned rules — and a convention such as value objects versus thin DTOs is checked
   only where a project declared it.
@@ -39,18 +41,22 @@ evidence says works:
 
 | Path | What it holds |
 |---|---|
-| [`loam-docs/`](loam-docs/) | Requirements and architecture, governed by loam |
-| [`loam-docs/features/FEAT-1-precise-advisory-pull-request-review/`](loam-docs/features/FEAT-1-precise-advisory-pull-request-review/) | FEAT-1: intent with its decisions, the C4 delta (seven bounded contexts), the API contract (OpenAPI, 15 operations), 40 requirements, 18 architecture obligations, five flows |
+| `.loam-docs/` (not committed) | The product family's docs repository, [Vizzori/docs](https://github.com/Vizzori/docs), checked out by `scripts/docs-checkout.sh` at a pinned commit. plumb's requirements and architecture live there, in `features/FEAT-1-precise-advisory-pull-request-review/`, governed by loam |
+| `crates/` | The Rust workspace: the `plumb` daemon (a stub until the tests are reviewed) and the black-box integration suite |
+| `tests/` | How the integration suite is laid out and run |
+| `scripts/` | Docs checkout and local test helpers |
 | [`research/`](research/) | The November 2026 research on open-source AI code review the requirements rest on: the report (in Russian) and six topic notes |
 | `.claude/` | loam's slash commands and Agent Skills, and plumb's own architecture skills, agents and boundary check |
-| `loam.json` | Binds this repository to the service id `plumb` |
+| `loam.json` | Binds this repository to the service id `plumb` and points `docsDir` at `.loam-docs` |
 
 ## Working with the requirements
 
-Requires Node.js 22.22.3 or newer and the `loam` CLI on `PATH` (or `npx loam` once it is a
-devDependency).
+Requires Node.js 22.22.3 or newer and the `loam` CLI on `PATH` (or
+`npx -y @ybotok/loam@0.2.0-alpha.22`). Requirements change only through a loam feature in
+Vizzori/docs; this repository holds no copy of them.
 
 ```bash
+scripts/docs-checkout.sh   # the family docs, into .loam-docs
 loam status            # what is in flight and what is owed
 loam validate --all    # the gate CI runs
 loam show FEAT-1       # the feature, joined for review
@@ -60,15 +66,15 @@ python3 .claude/skills/architecture-boundaries/scripts/check-boundaries.py   # n
 In Claude Code the lifecycle runs through `/loam-feature`, `/loam-implement FEAT-1 plumb`,
 `/loam-check FEAT-1`, `/loam-verify FEAT-1` and `/loam-ship FEAT-1`.
 
-Start a review of FEAT-1 with its [intent](loam-docs/features/FEAT-1-precise-advisory-pull-request-review/intent.md):
-its decisions table records what was settled and why, and one question — the implementation
-language — is still open.
+Start a review of FEAT-1 with its intent, `.loam-docs/features/FEAT-1-precise-advisory-pull-request-review/intent.md`:
+its decisions table records what was settled and why (the language, Rust, is the family's
+decision 0020), and its open questions say what gets built while they stay open.
 
 To look at the architecture, start the LikeC4 preview of the feature's delta (from this repository's
 root, with LikeC4 installed):
 
 ```bash
-npx likec4 start loam-docs/features/FEAT-1-precise-advisory-pull-request-review
+npx likec4 start .loam-docs/features/FEAT-1-precise-advisory-pull-request-review
 ```
 
 ## License

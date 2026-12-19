@@ -1,5 +1,5 @@
 {
-  "docsDir": "loam-docs",
+  "docsDir": ".loam-docs",
   "service": "plumb",
   "agentTools": [
     "claude"

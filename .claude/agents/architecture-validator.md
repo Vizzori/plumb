@@ -16,7 +16,7 @@ You validate that plumb's design keeps its boundaries. You report; you never edi
 1. `AGENTS.md`
 2. `.claude/skills/architecture-boundaries/SKILL.md`
 3. `.claude/skills/documentation-writing/SKILL.md`
-4. the feature under review in `loam-docs/features/`: `intent.md`, `delta.likec4`,
+4. the feature under review in `.loam-docs/features/` (the family docs checkout): `intent.md`, `delta.likec4`,
    `specs/plumb/arch.spec.md`, `specs/plumb/usecases/`
 5. the changed files or diff
 
@@ -34,7 +34,8 @@ Use Bash only for these read-only checks and for reading files; never write, com
 - A store read or written by anything but its own context's `repo`.
 - An edge into another context that does not target its `port`, or leaves without the caller's
   `<context>Client`.
-- Any route to the model provider other than `gateway.providers`, and any model request that
+- Any way out of plumb other than `gateway.sluiceClient` to sluice's trusted edge, any model
+  provider key held by plumb, and any model request that
   does not name its step, provider, model and connection profile.
 - A dependency cycle between contexts.
 - Business rules in `intake`, an adapter or a repository.

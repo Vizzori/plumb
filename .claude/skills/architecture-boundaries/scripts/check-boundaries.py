@@ -4,8 +4,9 @@
 Usage:
   check-boundaries.py [DIR ...]
 
-DIR is a directory of LikeC4 sources — by default every feature directory under
-loam-docs/features/ that holds a delta.likec4 (the archive excluded). The model is
+DIR is a directory of LikeC4 sources — by default every feature directory of the family
+docs checkout (the `docsDir` of loam.json, `.loam-docs`; see scripts/docs-checkout.sh)
+whose delta.likec4 draws plumb (`svc_plumb`), the archive excluded. The model is
 exported with the LikeC4 CLI: `likec4` on PATH, or the path in LIKEC4_BIN.
 
 Exit status: 0 when every relationship keeps the rules, 1 when one does not, 2 when
@@ -23,9 +24,9 @@ from pathlib import Path
 SYSTEM = "svc_plumb"
 CONTRACT_EDGE = f"{SYSTEM}.intake.http"
 OUTBOUND_ADAPTERS = ("Client",)            # suffix of a component that calls another context
-OWN_ADAPTERS = ("repo", "providers")      # the store adapter, the model-provider adapter
+OWN_ADAPTERS = ("repo", "sluiceClient")   # the store adapter, Model access's adapter to sluice
 INTAKE_ADAPTER = f"{SYSTEM}.intake.dispatcher"
-MODEL_PROVIDER_ADAPTER = f"{SYSTEM}.gateway.providers"
+MODEL_EGRESS_ADAPTER = f"{SYSTEM}.gateway.sluiceClient"   # Model access's only way out (Q18)
 MODEL_PORT = f"{SYSTEM}.gateway.port"
 
 
@@ -79,15 +80,16 @@ def check(model):
         src_ctx, dst_ctx = context_of(src, elements), context_of(dst, elements)
         dst_kind = elements.get(dst, {}).get("kind")
 
-        # Rule 1 — a store is touched only by its own context's repo.
-        if dst_kind == "database" and not (src_ctx == dst_ctx and leaf(src) == "repo"):
+        # Rule 1 — a store of plumb is touched only by its own context's repo. Other services'
+        # stores, drawn in the family's features, are theirs to govern.
+        if dst_kind == "database" and dst.startswith(SYSTEM + ".") and not (src_ctx == dst_ctx and leaf(src) == "repo"):
             violations.append(f"rule 1 (ownership): only the owning context's repo may touch a store — {where}")
 
-        # Rule 4 — the model provider is reached only through the gateway's provider adapters.
-        if src_ctx and dst_ctx is None and src != MODEL_PROVIDER_ADAPTER:
-            violations.append(f"rule 4 (model gateway): only {MODEL_PROVIDER_ADAPTER} leaves plumb — {where}")
+        # Rule 4 — models are reached only through Model access, whose sluice client is the only way out.
+        if src_ctx and dst_ctx is None and src != MODEL_EGRESS_ADAPTER:
+            violations.append(f"rule 4 (model access): only {MODEL_EGRESS_ADAPTER} leaves plumb — {where}")
         if dst == MODEL_PORT and leaf(src) != "modelClient":
-            violations.append(f"rule 4 (model gateway): the model port is called only by a modelClient — {where}")
+            violations.append(f"rule 4 (model access): the model port is called only by a modelClient — {where}")
 
         # Rule 2 — external actors enter at the contract edge only.
         if src_ctx is None and dst_ctx and dst != CONTRACT_EDGE:
@@ -124,16 +126,26 @@ def check(model):
     return violations, graph
 
 
+def docs_dir(root):
+    """The family docs checkout that loam.json's docsDir names."""
+    config = json.loads((root / "loam.json").read_text())
+    return (root / config["docsDir"]).resolve()
+
+
 def feature_dirs(root):
-    features = root / "loam-docs" / "features"
-    return sorted(p.parent for p in features.glob("*/delta.likec4") if p.parent.parent.name != "archive")
+    features = docs_dir(root) / "features"
+    return sorted(
+        p.parent for p in features.glob("*/delta.likec4")
+        if p.parent.parent.name != "archive" and SYSTEM in p.read_text()
+    )
 
 
 def main(argv):
     root = Path(__file__).resolve().parents[4]
     dirs = [Path(a) for a in argv] or feature_dirs(root)
     if not dirs:
-        sys.exit("check-boundaries: no feature directory with a delta.likec4 under loam-docs/features/")
+        sys.exit(f"check-boundaries: no feature under {docs_dir(root) / 'features'} draws {SYSTEM}"
+                 " — is the docs checkout there? (scripts/docs-checkout.sh)")
     failed = False
     for directory in dirs:
         model = export(directory)

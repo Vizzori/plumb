@@ -8,7 +8,9 @@ description: >-
 
 # Skill: Documentation writing
 
-plumb's requirements and architecture live in `loam-docs/`. They describe concrete behavior,
+plumb's requirements and architecture live in the product family's docs repository,
+Vizzori/docs, checked out at `.loam-docs/` (loam.json's `docsDir`); they change only through a
+loam feature there. They describe concrete behavior,
 not abstract intent: every rule, flow, invariant and scenario says what actually happens.
 
 ## Concrete behavior

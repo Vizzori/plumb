@@ -1,10 +1,10 @@
 ---
 name: architecture-boundaries
 description: >-
-  Use when designing or changing plumb's architecture — the C4 model in loam-docs, a new bounded
+  Use when designing or changing plumb's architecture — the C4 model in the family docs (.loam-docs), a new bounded
   context, a new dependency, a store, or code that crosses a context boundary. Enforces contexts
   that own their data, one way in per context, one way out per dependency, and model access only
-  through the model gateway. Run its boundary check before loam validate.
+  through Model access and sluice. Run its boundary check before loam validate.
 ---
 
 # Skill: Architecture boundaries
@@ -23,14 +23,15 @@ below hold for the model and for the code that implements it.
    the contract edge: external actors enter `intake.http`.
 3. **One way out per dependency.** A call leaves a context only through that context's adapter
    for the dependency: `<target>Client` for another context, `repo` for its own store,
-   `providers` for the model provider. Domain and application components call their own
+   `sluiceClient` for Model access's way to sluice. Domain and application components call their own
    adapters, never another context.
-4. **The model provider is reached only through the model gateway.** Only
-   `gateway.providers` talks to a provider. Every other context calls `gateway.port` through its
+4. **Models are reached only through Model access, and it leads only to sluice.** Only
+   `gateway.sluiceClient` opens a connection out of plumb, and only to sluice's trusted edge;
+   plumb holds no model provider key (FEAT-1 Q18). Every other context calls `gateway.port` through its
    own `modelClient`. Each request names its step, provider, model and connection profile —
    there is no hidden default and no silent fallback; an unsupported provider fails fast.
-   Provider credentials live only in the provider adapters and never appear in a log, an error,
-   a result or a string rendering.
+   The trusted edge's client certificate lives only in the sluice client and never appears in a
+   log, an error, a result or a string rendering.
 5. **Dependencies point one way.** Context dependencies form a directed acyclic graph:
    `intake → archive, review, outcomes, rules`; `outcomes → archive, review, rules, gateway`;
    `tuning → outcomes, archive, review, rules, gateway`; `review → archive, rules, gateway`.
@@ -39,7 +40,7 @@ below hold for the model and for the code that implements it.
 6. **The edge holds no business rule.** `intake` parses, validates, records and dispatches; it
    holds no store and decides nothing a domain component should.
 7. **Inside a context:** inbound edge → application → domain, with infrastructure (repositories,
-   clients, provider adapters) behind ports the application owns. The domain is free of
+   clients, the sluice client) behind ports the application owns. The domain is free of
    transport, persistence and framework types; identities and domain values are typed value
    objects or tiny types, never bare strings or numbers.
 
@@ -56,12 +57,13 @@ below hold for the model and for the code that implements it.
 ## Check
 
 ```bash
+scripts/docs-checkout.sh        # once: the family docs, where loam.json's docsDir points
 python3 .claude/skills/architecture-boundaries/scripts/check-boundaries.py
 loam validate --feature <FEAT>
 ```
 
-The script exports each feature's model with the LikeC4 CLI — `likec4` on `PATH`, or the path
-in `LIKEC4_BIN` — and checks rules 1–5 on every relationship. It prints the context dependency
+The script reads every feature of the family docs checkout that draws plumb, exports its model
+with the LikeC4 CLI — `likec4` on `PATH`, or the path in `LIKEC4_BIN` — and checks rules 1–5 on every relationship. It prints the context dependency
 graph, exits non-zero and names each violation with its rule. The one exception it knows is
 `intake.dispatcher`, the contract edge's single way out. A violation is fixed in the model, or
 argued in an ADR that names the trade — never waived in chat.
