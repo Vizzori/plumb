@@ -308,6 +308,22 @@ async fn reformatted_and_merged(world: &mut PlumbWorld) {
     let reformatted = head
         .replace("    let part_", "        let part_")
         .replace("// unchanged line 39", "// unchanged line 39\n");
+    // The proposer reports the finding where its code now is, as a model reading the file would.
+    let span = world.noted("span");
+    let length = span[1].as_u64().expect("e") as u32 - span[0].as_u64().expect("s") as u32;
+    let marker = format!("SPAN-{}", span[0]);
+    let start = crate::change::line_of(&reformatted, &marker);
+    world.script().await.plant(
+        &marker,
+        candidate(
+            "src/span.rs",
+            (start, start + length),
+            "correctness",
+            "high",
+            0.9,
+            "parses the span without checking its length",
+        ),
+    );
     let next = world
         .change
         .as_ref()

@@ -68,7 +68,7 @@ impl ModelScript {
             .lock()
             .expect("script")
             .iter()
-            .filter(|(marker, _)| request.contains(marker))
+            .filter(|(marker, _)| reads_code(request, marker))
             .map(|(_, c)| c.clone())
             .collect();
         json!({"candidates": candidates})
@@ -143,6 +143,18 @@ impl ModelScript {
             _ => json!({}),
         })
     }
+}
+
+/// Whether the request shows `marker` in code that exists at the reviewed revision: a line the
+/// diff removes (`-...`) is not code a proposer would report a defect in.
+fn reads_code(request: &Recorded, marker: &str) -> bool {
+    let text = request
+        .body
+        .pointer("/messages/0/content")
+        .and_then(Value::as_str)
+        .unwrap_or(&request.text);
+    text.lines()
+        .any(|line| line.contains(marker) && !line.starts_with('-'))
 }
 
 /// Answer every step of plumb from one script.
