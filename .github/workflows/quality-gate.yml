@@ -1,0 +1,157 @@
+# plumb's quality gate. Every job must pass before a change merges.
+#
+# While FEAT-1 is in its tests-first phase the daemon is a stub that answers "not implemented",
+# so the acceptance jobs are red by design: they show the tests fail for the right reason.
+# Nothing here is skipped, allowed to fail or weakened to make the gate green.
+name: quality-gate
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LOAM: npx -y @ybotok/loam@0.2.0-alpha.22
+  LIKEC4_VERSION: 1.61.1
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  unit:
+    name: unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Crate unit tests
+        run: cargo test --workspace --lib --bins
+      - name: Unit-level scenarios
+        run: PLUMB_TEST_LEVEL=unit cargo test -p plumb --test acceptance
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-unit
+          path: target/acceptance/unit.json
+
+  docs-and-model:
+    name: docs, generated suite and C4 boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Check out the family docs at the pinned commit
+        run: scripts/docs-checkout.sh
+      - name: loam validates FEAT-1
+        run: $LOAM validate --feature FEAT-1
+      - name: The generated Gherkin is current and unedited
+        run: |
+          $LOAM gherkin FEAT-1 --service plumb
+          git diff --exit-code -- tests/features
+          test -z "$(git status --porcelain -- tests/features)"
+      - name: Boundary check
+        run: |
+          npm install -g "likec4@${LIKEC4_VERSION}"
+          python3 .claude/skills/architecture-boundaries/scripts/check-boundaries.py
+      - name: Model-level scenarios
+        run: PLUMB_TEST_LEVEL=model cargo test -p plumb --test acceptance
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-model
+          path: target/acceptance/model.json
+
+  acceptance:
+    name: integration and contract scenarios
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Start the test stores
+        run: |
+          docker compose -f docker-compose.test.yml up -d
+          for i in $(seq 1 60); do docker compose -f docker-compose.test.yml exec -T postgres pg_isready -U postgres && break; sleep 1; done
+          for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:58333/ && break; sleep 1; done
+      - name: Build
+        run: cargo test -p plumb --test acceptance --no-run
+      - name: Integration scenarios (black-box daemon)
+        id: integration
+        run: PLUMB_TEST_LEVEL=integration cargo test -p plumb --test acceptance
+      - name: Contract scenarios (assembled daemon, observed at ports)
+        if: always()
+        run: PLUMB_TEST_LEVEL=contract cargo test -p plumb --test acceptance
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-integration-contract
+          path: |
+            target/acceptance/integration.json
+            target/acceptance/contract.json
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    env:
+      # Lines of crates/ the whole suite must cover. It applies to the implementation as it
+      # lands; raise it, never lower it.
+      COVERAGE_MIN_LINES: "80"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Start the test stores
+        run: |
+          docker compose -f docker-compose.test.yml up -d
+          for i in $(seq 1 60); do docker compose -f docker-compose.test.yml exec -T postgres pg_isready -U postgres && break; sleep 1; done
+          for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:58333/ && break; sleep 1; done
+      - name: Docs and LikeC4 for the model level
+        run: |
+          scripts/docs-checkout.sh
+          npm install -g "likec4@${LIKEC4_VERSION}"
+      - name: Run every level under coverage
+        run: |
+          cargo llvm-cov clean --workspace
+          status=0
+          cargo llvm-cov --no-report --workspace --lib --bins || status=1
+          for level in integration contract unit model; do
+            PLUMB_TEST_LEVEL=$level cargo llvm-cov --no-report -p plumb --test acceptance || status=1
+          done
+          echo "tests_status=$status" >> "$GITHUB_ENV"
+      - name: Report and enforce the threshold
+        run: |
+          cargo llvm-cov report --ignore-filename-regex 'plumb-testkit|tests/' --lcov --output-path lcov.info
+          cargo llvm-cov report --ignore-filename-regex 'plumb-testkit|tests/' --fail-under-lines "$COVERAGE_MIN_LINES"
+      - name: The suite passed under coverage
+        run: test "$tests_status" = 0
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: lcov.info

@@ -1,0 +1,472 @@
+# Which level runs each scenario that `loam gherkin FEAT-1 --service plumb` generated.
+#
+# integration  the built daemon binary, over the HTTP contract only, with a real Postgres, a real
+#              S3 store and a fake of sluice's trusted edge that the test controls
+# contract     the same daemon assembled in-process, driven over HTTP and observed at one
+#              context's port, because the Then names something the HTTP contract does not expose
+# unit         a domain policy called directly
+# model        the C4 model and the boundary check; the daemon is not involved
+#
+# Every non-integration entry says why. `digest` is the scenario's @loam-digest tag: when the
+# docs change a scenario, the suite refuses to run until this map is reviewed again.
+
+[[scenario]]
+requirement = "RULES-REGISTERED-ONLY"
+name = "A configuration file in the change has no effect on its own review"
+digest = "5157ca2335ffc293"
+level = "integration"
+
+[[scenario]]
+requirement = "RULES-CONVENTIONS"
+name = "No declaration, no comment"
+digest = "ea9f339f4e49ddcf"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-RULE-VALIDATION"
+name = "A candidate that would have hidden a real defect is rejected"
+digest = "c01f2fe23dfc1f30"
+level = "integration"
+
+[[scenario]]
+requirement = "DIALOG-REVERIFY"
+name = "A finding withdrawn after a good argument"
+digest = "d990dbe562f05221"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-GATE"
+name = "A candidate configuration that adds noise is rejected"
+digest = "b77dd1138def0a4e"
+level = "unit"
+reason = "A candidate configuration is produced only by Tuning from its own evidence; no operation lets a caller submit one. The gate's decision is a pure policy over two replays, tested on the policy; the replay wiring is covered by LEARN-RULE-VALIDATION and ARCH-REPLAY-ISOLATION at integration level."
+
+[[scenario]]
+requirement = "LEARN-GATE"
+name = "A trade worth making is accepted"
+digest = "7987e7a617728a6d"
+level = "unit"
+reason = "Same as the rejected case: the gate is a pure policy over two replays, and no operation submits a candidate configuration."
+
+[[scenario]]
+requirement = "LEARN-GATE"
+name = "A maintainer returns to an earlier configuration"
+digest = "4a59ef536a27331e"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-FAIL-LOUD"
+name = "A spent budget is visible"
+digest = "fbfa1f958cf82d72"
+level = "integration"
+
+[[scenario]]
+requirement = "CONTRACT-REVIEW-REQUEST"
+name = "A link in the context is not followed"
+digest = "a9332a7fd24607e6"
+level = "integration"
+
+[[scenario]]
+requirement = "CONTRACT-REVIEW-REQUEST"
+name = "A request without a diff is refused"
+digest = "1eecff462329ade2"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-BUDGET"
+name = "Findings beyond the limit are counted, not returned"
+digest = "b36a9d26675e50f4"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-ADVISORY"
+name = "Findings carry no verdict"
+digest = "a079955415830b7c"
+level = "integration"
+
+[[scenario]]
+requirement = "AUDIT-ON-ESCALATION"
+name = "The review result does not wait for the audit"
+digest = "424d5a0f0305147a"
+level = "integration"
+
+[[scenario]]
+requirement = "DEPTH-EXTENDED"
+name = "An extended review without a snapshot says what it lacks"
+digest = "3fa3f94a7f207113"
+level = "integration"
+
+[[scenario]]
+requirement = "MODEL-CHOICE"
+name = "Different models for proposing and verifying"
+digest = "292536c18fbec5c5"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-REVERIFY-ONCE"
+name = "A second dispute of the same finding is not verified again"
+digest = "a7ad636fe1a467f3"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-FINDING-IDENTITY"
+name = "A shifted line does not create a duplicate"
+digest = "4cccb40013f22f2e"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-ASYNC-AUDIT"
+name = "Triage starts an audit without holding the review"
+digest = "2bcddd25584563df"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-NO-EXECUTION"
+name = "A linter configuration in a snapshot is not run"
+digest = "b2cd33068802d3fe"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-PORTS-ONLY"
+name = "A call into another context's internals fails the boundary check"
+digest = "795b99448b4858d0"
+level = "model"
+reason = "The scenario is about the C4 model and the boundary check, not the daemon."
+
+[[scenario]]
+requirement = "ARCH-DATA-OWNERSHIP"
+name = "A component reading another context's store fails the boundary check"
+digest = "2137524f0c9da655"
+level = "model"
+reason = "The scenario is about the C4 model and the boundary check, not the daemon: the step adds the forbidden edge to a copy of FEAT-1's delta and runs check-boundaries.py."
+
+[[scenario]]
+requirement = "ARCH-DATA-OWNERSHIP"
+name = "Outcomes gets findings by asking Review"
+digest = "db4238ac3526999a"
+level = "contract"
+reason = "The Then names which component reads which store. Observable only in the assembled daemon: the outcome must exist (through the Outcomes port) while the database grants let no role but Review's touch the review schema."
+
+[[scenario]]
+requirement = "ARCH-CONTRACT-BOUNDARY"
+name = "One project's key cannot read another project's review"
+digest = "93b00a9e87af8847"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-CONTRACT-BOUNDARY"
+name = "Intake relays the registry's refusal"
+digest = "157496051ebad87c"
+level = "contract"
+reason = "The last step names an archive record of the refusal; the HTTP contract exposes no archive records, so the step reads them through the Archive port of the assembled daemon."
+
+[[scenario]]
+requirement = "ARCH-LIMITS-AT-GATEWAY"
+name = "A spent review sends nothing more to sluice"
+digest = "49b4abd5654a8569"
+level = "contract"
+reason = "The Then names Model access's call log, which no contract operation exposes."
+
+[[scenario]]
+requirement = "ARCH-SINGLE-EGRESS"
+name = "A request without a connection profile is refused"
+digest = "fd7988c9f9a906cf"
+level = "contract"
+reason = "The contract makes `profile` required in ModelChoice, so a request without one can only be built inside the daemon, at the model port."
+
+[[scenario]]
+requirement = "ARCH-SINGLE-EGRESS"
+name = "An unsupported request format fails fast"
+digest = "ed0dbfe5fee18678"
+level = "contract"
+reason = "The step names the profile router's own answer (an error code at the model port); the HTTP contract carries no model error codes."
+
+[[scenario]]
+requirement = "ARCH-SINGLE-EGRESS"
+name = "A model request reaches only sluice, and carries no provider key"
+digest = "af3e69b0e34b4a19"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-LEARNING-PIPELINE"
+name = "A candidate the critic rejects is never replayed"
+digest = "982702cd9b85c5c5"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-PIPELINE-ORDER"
+name = "An unverified candidate never reaches the result"
+digest = "a805fabfdd6648c1"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-OUTCOMES-FROM-FACTS"
+name = "An outcome carries its evidence"
+digest = "629412315fd4b8e6"
+level = "contract"
+reason = "The outcome's evidence (revision D, the final review) is held in the Outcomes store; ChangeState shows the status but not the evidence."
+
+[[scenario]]
+requirement = "ARCH-PROJECT-ISOLATION"
+name = "A rule learned in one project stays there"
+digest = "52dd1941e73c5f30"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-REPLAY-ISOLATION"
+name = "A replay shows up nowhere but in its own result"
+digest = "0157f2f83b869b2b"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-GATEWAY-RETRIES"
+name = "A rate limit is retried after the delay sluice asks for"
+digest = "6a41397c51366864"
+level = "contract"
+reason = "The Then names the call log and a typed error of the sluice client; both live behind the model port."
+
+[[scenario]]
+requirement = "ARCH-GATEWAY-RETRIES"
+name = "A spent team budget is not retried"
+digest = "737a88e8758e2a2b"
+level = "contract"
+reason = "The Then names a typed error of the sluice client, visible only at the model port."
+
+[[scenario]]
+requirement = "ARCH-GATEWAY-RETRIES"
+name = "A refused request is not retried"
+digest = "6581cec3576c483e"
+level = "contract"
+reason = "The Then names a typed error of the sluice client, visible only at the model port."
+
+[[scenario]]
+requirement = "ARCH-IMMUTABLE-RECORDS"
+name = "A result names the record of its request"
+digest = "36c618d9d2dc270b"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-PURE-ENGINE"
+name = "The same inputs give the same result"
+digest = "6b25a48787668bc8"
+level = "contract"
+reason = "A replay is started only through the Review port (Tuning's replayer is its one caller); no contract operation starts one."
+
+[[scenario]]
+requirement = "ARCH-RULE-RESOLUTION"
+name = "A result records the versions it used"
+digest = "73bbdee8a5073569"
+level = "integration"
+
+[[scenario]]
+requirement = "ARCH-RULE-RESOLUTION"
+name = "A learned rule that would silence security is refused"
+digest = "1af6209587cb08f1"
+level = "contract"
+reason = "Only Tuning's critic registers learned candidates, through the Rules port; no contract operation registers one, and the refusal code is the port's."
+
+[[scenario]]
+requirement = "AUDIT-REQUEST"
+name = "A nightly audit covers what changed since the last one"
+digest = "fc5bd9774ef36112"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-CATEGORIES"
+name = "A naming preference is not returned"
+digest = "0ee3e9a438c9b941"
+level = "integration"
+
+[[scenario]]
+requirement = "CONTRACT-CONTEXT"
+name = "A tracker ticket is the only context"
+digest = "8c5642b269427eaa"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-CONTEXT-TRUST"
+name = "A proposed specification cannot excuse a missing check"
+digest = "9e0bb517c57b2b84"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-INCREMENTAL"
+name = "A second request for the same revision returns the same result"
+digest = "833029187f46c18f"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-INCREMENTAL"
+name = "A dismissed finding is not raised again"
+digest = "9cf2efb6a9c2d23a"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-VERIFIED"
+name = "A refuted candidate is not returned"
+digest = "5de2885fbc344fef"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-VERIFIED"
+name = "An uncertain verdict gets a second look"
+digest = "0469cdf7bb3488a4"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-FAILURE-SCENARIO"
+name = "A vague concern is dropped"
+digest = "ce35522885afa82f"
+level = "integration"
+
+[[scenario]]
+requirement = "CONTRACT-REFUSALS"
+name = "A refused call has its status and changes nothing"
+digest = "86d8593f1af10f81"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-OUTCOMES"
+name = "A fix counts as confirmed addressed"
+digest = "29f41816e2fde063"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-OUTCOMES"
+name = "A refactor that keeps the defect is only touched"
+digest = "76404030e4c3cf22"
+level = "contract"
+reason = "The HTTP contract cannot say touched: ChangeState's statuses have no `touched` and the Report has no touched count, so the outcome is read through the Outcomes port."
+
+[[scenario]]
+requirement = "LEARN-OUTCOMES"
+name = "An outside contributor cannot dismiss a finding"
+digest = "6d87f80e413b502a"
+level = "integration"
+
+[[scenario]]
+requirement = "DEPTH-CONFIDENCE"
+name = "A migration forces an extended review"
+digest = "9283663d748b9c68"
+level = "integration"
+
+[[scenario]]
+requirement = "RULES-PARAMETERS"
+name = "A project raises the dismissal threshold"
+digest = "6c61193b7164b708"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-EXPECTATIONS"
+name = "An explicit criterion that the code contradicts"
+digest = "0915daf258d5b35d"
+level = "integration"
+
+[[scenario]]
+requirement = "CONTRACT-FEEDBACK"
+name = "An event about an unknown finding is refused"
+digest = "e0317ce928c5065c"
+level = "integration"
+
+[[scenario]]
+requirement = "RULES-CITED"
+name = "A finding against a ticket quotes the ticket"
+digest = "827ebec10c880e1b"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-ANCHOR"
+name = "A finding outside the diff is listed as unplaced"
+digest = "4e666224661e638f"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-LIMITS"
+name = "A review stops at its spend limit"
+digest = "b89327250bdcc80c"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-MISSED"
+name = "A reported miss joins the replay set"
+digest = "a56cb2d0d108f3b6"
+level = "unit"
+reason = "Tuning has no port and no contract operation shows a replay sample or its counts, so the two Thens are tested on Tuning's domain policies: the sample draw and the miss tally. The path from postFeedback to Tuning is not covered at this level; see the report."
+
+[[scenario]]
+requirement = "LEARN-RULE-EFFECTS"
+name = "Dismissals do not silence a security finding"
+digest = "66d2cb41d4aa007e"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-INTRODUCED-ONLY"
+name = "An old defect in untouched code stays out of the review"
+digest = "e69488434e7452e2"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-UNTRUSTED"
+name = "An instruction in the context changes nothing"
+digest = "a532c361c5364c4b"
+level = "integration"
+
+[[scenario]]
+requirement = "CONTRACT-REVIEW-RESULT"
+name = "The integrator fetches a completed result"
+digest = "0af7da77f719a2e5"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-RULE-CANDIDATES"
+name = "A candidate is no wider than its evidence"
+digest = "196b72ef1b339337"
+level = "integration"
+
+[[scenario]]
+requirement = "RULES-LAYERS"
+name = "A path scope overrides the project"
+digest = "8ad5c9b9f45fbbed"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-RULE-LIFECYCLE"
+name = "A withholding rule waits for a maintainer"
+digest = "54d4c20abb8fbddb"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-RULE-LIFECYCLE"
+name = "A narrow downgrade activates by itself"
+digest = "98f3bbedee53c167"
+level = "integration"
+
+[[scenario]]
+requirement = "REVIEW-SILENCE"
+name = "A change with no defect gets no findings"
+digest = "d7f72f097bd1f9b6"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-DEPTH-CALIBRATION"
+name = "An exploratory extended review is recorded, not returned"
+digest = "a0da5726a7ba9a6c"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-METRIC"
+name = "The report shows the share and its counts"
+digest = "4d1030706ceeb288"
+level = "integration"
+
+[[scenario]]
+requirement = "DEPTH-BANDS"
+name = "A middle confidence suggests instead of escalating"
+digest = "981c597f83c4891a"
+level = "integration"
+
+[[scenario]]
+requirement = "LEARN-REPLIES"
+name = "\"Not critical\" downgrades but never withholds"
+digest = "8ba6fd860d101939"
+level = "integration"

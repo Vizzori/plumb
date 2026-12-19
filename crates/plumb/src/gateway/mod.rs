@@ -1,0 +1,141 @@
+//! Model access: the only way out of plumb, and it leads only to sluice's trusted edge.
+
+use std::time::SystemTime;
+
+use async_trait::async_trait;
+use thiserror::Error;
+
+use crate::port::PortError;
+use crate::project::{JobId, ProjectRef};
+
+/// A step of plumb that uses a model (MODEL-CHOICE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Triage,
+    Context,
+    Propose,
+    Verify,
+    Classify,
+    Critic,
+    Embed,
+}
+
+/// A limit a job can reach (REVIEW-LIMITS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Tokens,
+    Steps,
+    WallClock,
+    Spend,
+}
+
+/// The limits of the job a model request belongs to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobLimits {
+    pub max_tokens: Option<u64>,
+    pub max_steps: Option<u32>,
+    pub max_wall_seconds: Option<u64>,
+    pub max_usd: Option<f64>,
+    /// Attempts for an answer sluice allows to be retried (a rate limit or a server error).
+    pub retry_attempts: u32,
+}
+
+/// One model request as it reaches the model port. Every field but the body is required; a
+/// request that lacks one is refused, never completed with a default (ARCH-SINGLE-EGRESS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelRequest {
+    pub job: Option<JobId>,
+    pub project: ProjectRef,
+    pub step: Option<Step>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub limits: Option<JobLimits>,
+    pub replay: Option<bool>,
+    /// The request in the profile's format, without credentials.
+    pub body: serde_json::Value,
+}
+
+/// A model's answer, with what it cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelAnswer {
+    pub body: serde_json::Value,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// Why a model request failed. `code()` is the stable code a caller branches on.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum ModelError {
+    #[error("the request names no {0}")]
+    Incomplete(&'static str),
+    #[error("no connection profile named {0}")]
+    ProfileUnknown(String),
+    #[error("sluice does not pass through the request format {0}")]
+    FormatUnsupported(String),
+    #[error("the job reached its {0:?} limit")]
+    LimitReached(Limit),
+    #[error("sluice answered {status} {code}: {cause}")]
+    Sluice {
+        status: u16,
+        code: String,
+        cause: String,
+    },
+    #[error("{0} is not implemented yet")]
+    NotImplemented(&'static str),
+}
+
+impl ModelError {
+    pub fn code(&self) -> String {
+        match self {
+            Self::Incomplete("connection profile") => "profile_missing".into(),
+            Self::Incomplete(_) => "model_request_incomplete".into(),
+            Self::ProfileUnknown(_) => "profile_unknown".into(),
+            Self::FormatUnsupported(_) => "format_unsupported".into(),
+            Self::LimitReached(_) => "limit_reached".into(),
+            Self::Sluice { code, .. } => code.clone(),
+            Self::NotImplemented(_) => "not_implemented".into(),
+        }
+    }
+}
+
+/// What happened to one attempt, as the call log records it (ARCH-LIMITS-AT-GATEWAY).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallOutcome {
+    /// sluice answered; `sluice_code` is its error code when it refused.
+    Answered {
+        status: u16,
+        sluice_code: Option<String>,
+    },
+    /// The budget guard refused the request before it left.
+    RefusedBeforeSending { limit: Limit },
+}
+
+/// One entry of Model access's call log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallLogEntry {
+    pub attempt: u32,
+    pub at: SystemTime,
+    pub outcome: CallOutcome,
+}
+
+/// The only way into Model access.
+#[async_trait]
+pub trait ModelPort: Send + Sync {
+    async fn send(&self, request: ModelRequest) -> Result<ModelAnswer, ModelError>;
+    async fn call_log(&self, job: &JobId) -> Result<Vec<CallLogEntry>, PortError>;
+}
+
+pub(crate) struct StubModelAccess;
+
+#[async_trait]
+impl ModelPort for StubModelAccess {
+    async fn send(&self, _request: ModelRequest) -> Result<ModelAnswer, ModelError> {
+        Err(ModelError::NotImplemented("ModelPort::send"))
+    }
+
+    async fn call_log(&self, _job: &JobId) -> Result<Vec<CallLogEntry>, PortError> {
+        Err(PortError::NotImplemented("ModelPort::call_log"))
+    }
+}
