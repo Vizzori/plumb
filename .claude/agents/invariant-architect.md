@@ -13,7 +13,7 @@ You turn implicit safety rules into explicit, testable invariants.
 
 ## Working rules
 
-- Start from the feature's documents in `loam-docs/features/` and, once it exists, the code.
+- Start from the feature's documents in `.loam-docs/features/` (the family docs checkout; changes go to Vizzori/docs through a loam feature) and, once it exists, the code.
 - Name the actor, the object, the trigger, the allowed state, the rejected state and the
   recovery — following `.claude/skills/documentation-writing/SKILL.md`.
 - Keep each invariant small enough to test in one focused scenario.

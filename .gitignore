@@ -5,3 +5,9 @@ node_modules/
 .claude/launch.json
 .claude/settings.local.json
 .claude/worktrees/
+
+# The family docs checkout that loam.json points at (scripts/docs-checkout.sh)
+.loam-docs/
+
+# Rust build output
+/target/

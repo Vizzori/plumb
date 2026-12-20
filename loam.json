@@ -1,6 +1,7 @@
 {
-  "docsDir": "loam-docs",
+  "docsDir": ".loam-docs",
   "service": "plumb",
+  "gherkinDir": "tests/features",
   "agentTools": [
     "claude"
   ],
