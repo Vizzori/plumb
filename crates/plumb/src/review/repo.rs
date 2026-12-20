@@ -561,7 +561,7 @@ impl ReviewPort for Review {
         let client = self.inner.store.client().await?;
         let row = client
             .query_opt(
-                "SELECT id, seq FROM review.reviews WHERE organization = $1 AND project = $2 AND request_digest = $3 ORDER BY seq LIMIT 1",
+                "SELECT id, seq, status FROM review.reviews WHERE organization = $1 AND project = $2 AND request_digest = $3 ORDER BY seq LIMIT 1",
                 &[&job.project.organization, &job.project.project, &job.request.0],
             )
             .await
@@ -569,6 +569,14 @@ impl ReviewPort for Review {
             .ok_or(PortError::NotFound)?;
         drop(client);
         let (review_id, seq): (String, i64) = (row.get(0), row.get(1));
+        if row.get::<_, &str>(2) != "completed" {
+            return Err(PortError::refused(
+                "review_not_completed",
+                format!(
+                    "{review_id} did not complete, so a replay of it has nothing to be compared with"
+                ),
+            ));
+        }
         let bytes = self.inner.archive.read(&job.project, &job.request).await?;
         let request: ReviewRequest =
             serde_json::from_slice(&bytes).map_err(|e| PortError::Failed(e.to_string()))?;

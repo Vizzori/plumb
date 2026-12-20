@@ -87,11 +87,12 @@ pub fn claim_similarity(a: &str, b: &str) -> f64 {
 }
 
 impl LearnedRule {
-    /// Whether the rule covers a finding of `category` at `path` that claims `claim`.
-    pub fn matches(&self, category: &str, path: &str, claim: &str) -> bool {
+    /// Whether the rule covers a finding of `category` at `path` whose claim is as close to the
+    /// rule's as `similarity` asks.
+    pub fn matches(&self, category: &str, path: &str, claim: &str, similarity: f64) -> bool {
         self.category == category
             && self.paths.iter().any(|p| glob_matches(p, path))
-            && claim_similarity(&self.claim, claim) >= 0.6
+            && claim_similarity(&self.claim, claim) >= similarity
     }
 
     /// Whether it covers the whole project rather than a path scope or a layer.
@@ -129,19 +130,25 @@ mod tests {
         assert!(r.matches(
             "correctness",
             "src/api/dto/a.rs",
-            "misses a null check in the DTO mapper"
+            "misses a null check in the DTO mapper",
+            0.85
         ));
         assert!(!r.matches(
             "security",
             "src/api/dto/a.rs",
-            "misses a null check in the DTO mapper"
+            "misses a null check in the DTO mapper",
+            0.85
         ));
         assert!(!r.matches(
             "correctness",
             "src/domain/a.rs",
-            "misses a null check in the DTO mapper"
+            "misses a null check in the DTO mapper",
+            0.85
         ));
-        assert!(!r.matches("correctness", "src/api/dto/a.rs", "divides by zero"));
+        assert!(!r.matches("correctness", "src/api/dto/a.rs", "divides by zero", 0.85));
+        let close = "misses a null check in the order mapper";
+        assert!(r.matches("correctness", "src/api/dto/a.rs", close, 0.7));
+        assert!(!r.matches("correctness", "src/api/dto/a.rs", close, 0.85));
         assert!(!r.whole_project());
         assert!(rule(&["**"]).whole_project());
     }

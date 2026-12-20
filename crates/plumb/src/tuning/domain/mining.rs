@@ -1,7 +1,7 @@
 //! Rule mining (LEARN-RULE-CANDIDATES): repeated, structurally similar dismissals in one project
-//! become a candidate no wider than its evidence. Stage one groups by category, path scope and
-//! claim; stage two, comparing the meaning of claims by embedding, waits for an embeddings route
-//! (Q26).
+//! become a candidate no wider than its evidence. Stage one groups by category and path scope;
+//! stage two, comparing the meaning of claims by embedding, waits for an embeddings route (Q26).
+//! Until then the configured similarity is asked of the claims' words.
 
 use std::collections::BTreeSet;
 
@@ -64,7 +64,12 @@ fn directory(path: &str) -> String {
 }
 
 /// Group dismissals; return the groups that reach the configured minimums.
-pub fn groups(dismissed: &[Dismissed], min_count: usize, min_people: usize) -> Vec<Group> {
+pub fn groups(
+    dismissed: &[Dismissed],
+    min_count: usize,
+    min_people: usize,
+    similarity: f64,
+) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut authors: Vec<BTreeSet<String>> = Vec::new();
     for d in dismissed {
@@ -73,7 +78,7 @@ pub fn groups(dismissed: &[Dismissed], min_count: usize, min_people: usize) -> V
             g.withholds == d.withholds
                 && g.category == d.category
                 && g.directory == dir
-                && claim_similarity(&g.claim, &d.claim) >= 0.6
+                && claim_similarity(&g.claim, &d.claim) >= similarity
         });
         let i = match found {
             Some(i) => i,
@@ -134,6 +139,17 @@ mod tests {
     }
 
     #[test]
+    fn the_configured_similarity_decides_what_is_alike() {
+        let mut all = [
+            d("1", "src/api/dto/a.rs", "m1"),
+            d("2", "src/api/dto/b.rs", "m2"),
+        ];
+        all[1].claim = "misses a null check in the order mapper".into();
+        assert_eq!(groups(&all, 2, 2, 0.7).len(), 1);
+        assert!(groups(&all, 2, 2, 0.85).is_empty());
+    }
+
+    #[test]
     fn a_candidate_is_no_wider_than_its_evidence() {
         let all = [
             d("1", "src/api/dto/a.rs", "m1"),
@@ -141,10 +157,10 @@ mod tests {
             d("3", "src/api/dto/c.rs", "m1"),
             d("4", "src/domain/x.rs", "m1"),
         ];
-        let found = groups(&all, 3, 2);
+        let found = groups(&all, 3, 2, 0.85);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].scope(), vec!["src/api/dto/**"]);
-        assert!(groups(&all, 4, 2).is_empty());
-        assert!(groups(&all[..3], 3, 3).is_empty());
+        assert!(groups(&all, 4, 2, 0.85).is_empty());
+        assert!(groups(&all[..3], 3, 3, 0.85).is_empty());
     }
 }

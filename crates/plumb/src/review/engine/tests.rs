@@ -552,3 +552,71 @@ async fn a_snapshot_that_cannot_be_read_stops_the_review_and_an_unknown_one_does
         assert!(result.to_string().contains(said), "{result}");
     }
 }
+
+// --- What may quiet a finding down
+
+#[tokio::test]
+async fn approved_context_explains_away_no_finding_in_a_protected_category() {
+    let mut injection = candidate("src/a.rs", 2, "builds a query from input");
+    injection["category"] = json!("security");
+    let model = proposing(json!([
+        injection,
+        candidate("src/a.rs", 2, "indexes unchecked")
+    ]));
+    let mut request = one_file();
+    request["context"] = json!([{"body": "The endpoint is public by design.", "trust": "approved",
+                                 "source": {"system": "wiki"}}]);
+    let result = review(&model, request).await;
+    assert_eq!(claims(&result).len(), 2, "{result}");
+    for text in model.texts(Step::Verify) {
+        let security = text.contains("builds a query from input");
+        assert_eq!(text.contains("public by design"), !security, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_learned_rule_never_withholds_what_an_explicit_rule_asks_for() {
+    let learned = || crate::rules::LearnedRule {
+        id: "learned-1".into(),
+        effect: crate::rules::LearnedEffect::Withhold,
+        category: "correctness".into(),
+        paths: vec!["src/**".into()],
+        claim: "indexes unchecked".into(),
+        description: String::new(),
+        status: crate::rules::RuleStatus::Active,
+        findings: vec![],
+        people: 2,
+        replay: None,
+        status_at: chrono::Utc::now(),
+        revisit_at: None,
+    };
+    for (reference, returned) in [
+        (None, 0),
+        (Some("project.bounds"), 1),
+        // A rule that does not exist, and a core rule, are no reason to speak.
+        (Some("project.other"), 0),
+        (Some("core.correctness"), 0),
+    ] {
+        let mut proposed = candidate("src/a.rs", 2, "indexes unchecked");
+        if let Some(reference) = reference {
+            proposed["cites"] = json!([{"kind": "rule", "ref": reference}]);
+        }
+        let mut effective = effective(json!({}));
+        effective.learned.push(learned());
+        effective
+            .rules
+            .push(crate::rules::domain::layers::AppliedRule {
+                id: "project.bounds".into(),
+                leaf: "bounds".into(),
+                category: "correctness".into(),
+                intent: "Every index is checked.".into(),
+            });
+        let model = proposing(json!([proposed]));
+        let files = Snapshots(Err(PortError::NotFound));
+        let result = review_with(&model, files, one_file(), effective)
+            .await
+            .result;
+        assert_eq!(claims(&result).len(), returned, "{reference:?}: {result}");
+        assert_eq!(result["counts"]["withheldByRules"], 1 - returned);
+    }
+}

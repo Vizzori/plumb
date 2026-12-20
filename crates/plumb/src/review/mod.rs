@@ -71,7 +71,8 @@ pub struct ReviewedRevision {
 #[async_trait]
 pub trait ReviewPort: Send + Sync {
     /// Review an archived request again and return the result in the contract's `ReviewResult`
-    /// shape; a replay writes nothing and starts no audit.
+    /// shape; a replay writes nothing and starts no audit. Refused with `review_not_completed`
+    /// when the request's own review did not complete.
     async fn replay(&self, job: ReplayJob) -> Result<Value, PortError>;
 
     /// The findings returned for a change, from the finding ledger.

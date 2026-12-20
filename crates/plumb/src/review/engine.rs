@@ -413,6 +413,13 @@ impl Engine {
                 continue;
             };
             candidate.side = Some(side.as_str().into());
+            // No context, however approved, explains away a finding in a protected category
+            // (REVIEW-CONTEXT-TRUST).
+            let excuses = if inputs.effective.is_protected(&candidate.category) {
+                ""
+            } else {
+                approved.as_str()
+            };
             if !introduced(&candidate, content, &diff, &added) {
                 continue;
             }
@@ -421,7 +428,7 @@ impl Engine {
                     client,
                     &candidate,
                     &code,
-                    &approved,
+                    excuses,
                     None,
                     p.review.second_verification_below,
                 )
@@ -849,11 +856,12 @@ impl Engine {
                 continue;
             }
             let c = &finding.candidate;
-            if !effective.is_protected(&c.category) {
+            let similarity = effective.parameters.learning.similarity;
+            if !effective.is_protected(&c.category) && !rests_on_explicit_rule(c, effective) {
                 if let Some(rule) = effective
                     .learned
                     .iter()
-                    .find(|r| r.matches(&c.category, &c.path, &c.claim))
+                    .find(|r| r.matches(&c.category, &c.path, &c.claim, similarity))
                 {
                     if inputs.candidate.as_deref() == Some(rule.id.as_str()) {
                         withheld_by_candidate.push(finding.id.clone());
@@ -871,7 +879,7 @@ impl Engine {
                 for rule in effective
                     .shadow
                     .iter()
-                    .filter(|r| r.matches(&c.category, &c.path, &c.claim))
+                    .filter(|r| r.matches(&c.category, &c.path, &c.claim, similarity))
                 {
                     shadow.push((rule.id.clone(), finding.id.clone()));
                 }
@@ -995,6 +1003,15 @@ fn admissible(candidate: &Candidate, effective: &EffectiveRules) -> bool {
             && c["ref"]
                 .as_str()
                 .is_some_and(|r| effective.cites_inapplicable_rule(&candidate.path, r))
+    })
+}
+
+fn rests_on_explicit_rule(candidate: &Candidate, effective: &EffectiveRules) -> bool {
+    candidate.cites.iter().any(|c| {
+        c["kind"] == "rule"
+            && c["ref"]
+                .as_str()
+                .is_some_and(|r| effective.cites_explicit_rule(&candidate.path, r))
     })
 }
 

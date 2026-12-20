@@ -174,6 +174,28 @@ impl EffectiveRules {
         FileRules { rules, categories }
     }
 
+    /// The rules a person wrote for any of `paths`: every one but the built-in core rules.
+    pub fn explicit_rules(&self, paths: &[String]) -> Vec<AppliedRule> {
+        let mut found: Vec<AppliedRule> = Vec::new();
+        for rule in paths.iter().flat_map(|p| self.for_file(p).rules) {
+            if !rule.id.starts_with("core.") && !found.iter().any(|f| f.id == rule.id) {
+                found.push(rule);
+            }
+        }
+        found
+    }
+
+    /// Whether a finding rests on a rule a person wrote for its file. Such a rule outranks every
+    /// learned one (RULES-LAYERS).
+    pub fn cites_explicit_rule(&self, path: &str, reference: &str) -> bool {
+        let leaf = reference.rsplit(['/', '.']).next().unwrap_or(reference);
+        !reference.starts_with("core.")
+            && self
+                .explicit_rules(&[path.to_string()])
+                .iter()
+                .any(|r| r.leaf == leaf)
+    }
+
     /// Whether a citation of a rule (any of `ref`'s spellings) names a rule that applies to the
     /// file, if it names a convention rule at all.
     pub fn cites_inapplicable_rule(&self, path: &str, reference: &str) -> bool {
