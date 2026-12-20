@@ -436,7 +436,7 @@ impl Engine {
             {
                 Ok(v) if v.confirmed => progress.verified.push(Finding {
                     id: identity(&request.change.id, &candidate, content),
-                    severity: candidate.severity(),
+                    severity: severity(&candidate, &inputs.effective),
                     confidence: candidate.confidence.unwrap_or(v.confidence),
                     evidence: v.evidence,
                     candidate,
@@ -722,7 +722,7 @@ impl Engine {
                 rules.categories.join(", ")
             ));
             for rule in rules.rules {
-                text.push_str(&format!("  - {}: {}\n", rule.id, rule.intent));
+                text.push_str(&prompts::render_rule(&rule));
             }
         }
         if !expectations.is_empty() {
@@ -776,6 +776,9 @@ impl Engine {
                 "- {path} (categories: {})\n",
                 rules.categories.join(", ")
             ));
+            for rule in &rules.rules {
+                text.push_str(&prompts::render_rule(rule));
+            }
         }
         if !context.is_empty() {
             text.push_str(&format!(
@@ -816,7 +819,7 @@ impl Engine {
             {
                 Ok(v) if v.confirmed => audit.findings.push(Finding {
                     id: identity("", &candidate, content),
-                    severity: candidate.severity(),
+                    severity: severity(&candidate, effective),
                     confidence: candidate.confidence.unwrap_or(v.confidence),
                     evidence: v.evidence,
                     candidate,
@@ -988,8 +991,8 @@ fn parse_candidates(answer: &Value) -> Proposed {
 }
 
 /// Whether a candidate may become a finding at all: it states a failure, its category is one the
-/// file's rules ask for (REVIEW-CATEGORIES), and it cites no convention rule the file does not
-/// have (RULES-CONVENTIONS).
+/// file's rules ask for (REVIEW-CATEGORIES), and it cites no rule that does not apply to the file
+/// (RULES-CONVENTIONS).
 fn admissible(candidate: &Candidate, effective: &EffectiveRules) -> bool {
     if !candidate.states_failure() {
         return false;
@@ -998,21 +1001,33 @@ fn admissible(candidate: &Candidate, effective: &EffectiveRules) -> bool {
     if !rules.categories.contains(&candidate.category) {
         return false;
     }
-    !candidate.cites.iter().any(|c| {
-        c["kind"] == "rule"
-            && c["ref"]
-                .as_str()
-                .is_some_and(|r| effective.cites_inapplicable_rule(&candidate.path, r))
-    })
+    !cited_rules(candidate)
+        .iter()
+        .any(|r| effective.cites_inapplicable_rule(&candidate.path, r))
+}
+
+/// The rules a candidate cites.
+fn cited_rules(candidate: &Candidate) -> Vec<&str> {
+    candidate
+        .cites
+        .iter()
+        .filter(|c| c["kind"] == "rule")
+        .filter_map(|c| c["ref"].as_str())
+        .collect()
 }
 
 fn rests_on_explicit_rule(candidate: &Candidate, effective: &EffectiveRules) -> bool {
-    candidate.cites.iter().any(|c| {
-        c["kind"] == "rule"
-            && c["ref"]
-                .as_str()
-                .is_some_and(|r| effective.cites_explicit_rule(&candidate.path, r))
-    })
+    cited_rules(candidate)
+        .iter()
+        .any(|r| effective.cites_explicit_rule(&candidate.path, r))
+}
+
+/// How severe a finding is: as the rule it rests on says, or else as the proposer judged it.
+fn severity(candidate: &Candidate, effective: &EffectiveRules) -> Severity {
+    effective
+        .severity_of(&candidate.path, &cited_rules(candidate))
+        .and_then(|s| Severity::parse(s.as_str()))
+        .unwrap_or_else(|| candidate.severity())
 }
 
 /// The affected area of an escalation (Q6): the changed files, and their callers to the

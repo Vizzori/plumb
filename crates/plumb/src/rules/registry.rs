@@ -134,6 +134,14 @@ fn learned_json(rule: &LearnedRule, revisit: Option<DateTime<Utc>>) -> Value {
     v
 }
 
+/// Refuse what plumb would accept and then ignore, in rules wherever they are written.
+fn supported<'a>(rules: impl IntoIterator<Item = &'a RuleDefinition>) -> Result<(), PortError> {
+    match rules.into_iter().find_map(RuleDefinition::unsupported) {
+        Some(what) => Err(violation(what)),
+        None => Ok(()),
+    }
+}
+
 fn violation(message: impl Into<String>) -> PortError {
     PortError::refused("contract_violation", message)
 }
@@ -240,14 +248,14 @@ impl Registry {
                 })?;
             merge(&mut merged, &pack.parameters);
             for rule in &pack.rules {
-                rules.push(applied(qualified, rule));
+                rules.push(rule.applied(qualified));
             }
             for convention in pack.conventions {
                 conventions.push((qualified.clone(), convention));
             }
         }
         for rule in &config.rules {
-            rules.push(applied("project", rule));
+            rules.push(rule.applied("project"));
         }
         merge(&mut merged, &config.parameters);
         let parameters = Parameters::from_merged(&merged).map_err(violation)?;
@@ -272,15 +280,6 @@ impl Registry {
             learned: Vec::new(),
             shadow: Vec::new(),
         })
-    }
-}
-
-fn applied(qualifier: &str, rule: &RuleDefinition) -> super::domain::layers::AppliedRule {
-    super::domain::layers::AppliedRule {
-        id: format!("{qualifier}.{}", rule.id),
-        leaf: rule.id.clone(),
-        category: rule.category.clone(),
-        intent: rule.intent.clone(),
     }
 }
 
@@ -359,7 +358,14 @@ impl RulesPort for Registry {
             .map_err(|e| violation(format!("RulePack: {e}")))?;
         let mut merged = defaults();
         merge(&mut merged, &parsed.parameters);
-        Parameters::from_merged(&merged).map_err(violation)?;
+        let parameters = Parameters::from_merged(&merged).map_err(violation)?;
+        if let Some(what) = parameters.unsupported() {
+            return Err(violation(what));
+        }
+        supported(&parsed.rules)?;
+        for convention in &parsed.conventions {
+            supported(convention.options.iter().flat_map(|o| &o.rules))?;
+        }
         let content = digest(body.to_string().as_bytes());
         let client = self.store.client().await?;
         let existing = client
@@ -396,7 +402,24 @@ impl RulesPort for Registry {
         body: &Value,
     ) -> Result<Configuration, PortError> {
         // Resolving it checks the contract and that every extended pack version exists.
-        self.resolve(project, 0, body).await?;
+        let effective = self.resolve(project, 0, body).await?;
+        if let Some(what) = effective.parameters.unsupported() {
+            return Err(violation(what));
+        }
+        if effective.parameters.verifier_of_the_same_family() {
+            return Err(violation(
+                "parameters: models.verify is of the same provider family as models.propose, and the configuration names another; \
+                 choose one of another family, or set review.verifierDifferentFamily to false",
+            ));
+        }
+        if effective.scopes.iter().any(|s| s.parameters.is_some()) {
+            return Err(violation(
+                "scopes: plumb does not support parameters for a path scope yet; set them for the project",
+            ));
+        }
+        let config: ProjectConfig = serde_json::from_value(body.clone())
+            .map_err(|e| violation(format!("ProjectConfig: {e}")))?;
+        supported(&config.rules)?;
         let mut pinned = Vec::new();
         set_paths(&body["parameters"], "", &mut pinned);
         let mut client = self.store.client().await?;

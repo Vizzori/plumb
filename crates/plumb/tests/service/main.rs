@@ -12,3 +12,4 @@ mod answers;
 mod learning;
 mod outcomes;
 mod restarts;
+mod settings;

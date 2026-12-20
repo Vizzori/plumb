@@ -610,6 +610,7 @@ async fn a_learned_rule_never_withholds_what_an_explicit_rule_asks_for() {
                 leaf: "bounds".into(),
                 category: "correctness".into(),
                 intent: "Every index is checked.".into(),
+                ..Default::default()
             });
         let model = proposing(json!([proposed]));
         let files = Snapshots(Err(PortError::NotFound));
@@ -619,4 +620,30 @@ async fn a_learned_rule_never_withholds_what_an_explicit_rule_asks_for() {
         assert_eq!(claims(&result).len(), returned, "{reference:?}: {result}");
         assert_eq!(result["counts"]["withheldByRules"], 1 - returned);
     }
+}
+
+#[tokio::test]
+async fn the_rule_a_finding_rests_on_sets_its_severity_and_reaches_the_proposer_whole() {
+    let rule: crate::rules::domain::layers::RuleDefinition = serde_json::from_value(json!({
+        "id": "bounds", "category": "correctness", "severity": "low", "intent": "Every index is checked.",
+        "scope": {"paths": ["src/**"]}, "examples": {"good": ["v.get(i)"], "bad": ["v[i]"]},
+    }))
+    .expect("rule");
+    let mut cites = candidate("src/a.rs", 2, "indexes unchecked");
+    cites["cites"] = json!([{"kind": "rule", "ref": "project.bounds"}]);
+    let model = proposing(json!([cites, candidate("src/a.rs", 2, "loses the error")]));
+    let mut effective = effective(json!({}));
+    effective.rules.push(rule.applied("project"));
+    let files = Snapshots(Err(PortError::NotFound));
+    let result = review_with(&model, files, one_file(), effective)
+        .await
+        .result;
+    assert_eq!(claims(&result), ["loses the error", "indexes unchecked"]);
+    assert_eq!(result["findings"][0]["severity"], "high", "{result}");
+    assert_eq!(result["findings"][1]["severity"], "low", "{result}");
+    let asked = &model.texts(Step::Propose)[0];
+    assert!(
+        asked.contains("(severity low)") && asked.contains("Good: v.get(i)"),
+        "{asked}"
+    );
 }

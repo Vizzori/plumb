@@ -33,6 +33,12 @@ pub fn defaults() -> Value {
     })
 }
 
+/// The steps plumb asks a model for. `embed` is in the contract and waits for sluice to offer an
+/// embeddings route (Q26).
+pub const STEPS: [&str; 6] = [
+    "triage", "context", "propose", "verify", "classify", "critic",
+];
+
 /// Merge `layer` into `base`: objects key by key, everything else replaced.
 pub fn merge(base: &mut Value, layer: &Value) {
     match (base, layer) {
@@ -65,7 +71,7 @@ pub fn set_paths(layer: &Value, prefix: &str, out: &mut Vec<String>) {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelChoice {
     pub provider: String,
     pub model: String,
@@ -73,7 +79,7 @@ pub struct ModelChoice {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviewParameters {
     pub max_inline_findings: usize,
     pub verifier_different_family: bool,
@@ -82,7 +88,7 @@ pub struct ReviewParameters {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LimitParameters {
     pub max_tokens: Option<u64>,
     pub max_steps: Option<u32>,
@@ -92,7 +98,7 @@ pub struct LimitParameters {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EscalationParameters {
     pub suggest_from: f64,
     pub extended_at: f64,
@@ -114,7 +120,7 @@ pub enum Approval {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LearningParameters {
     pub min_similar_dismissals: usize,
     pub min_distinct_people: usize,
@@ -133,6 +139,7 @@ pub struct LearningParameters {
 
 /// The parameters in effect for a project.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Parameters {
     pub review: ReviewParameters,
     pub limits: LimitParameters,
@@ -145,6 +152,48 @@ impl Parameters {
     /// Read merged layers; an error names what the contract does not accept.
     pub fn from_merged(merged: &Value) -> Result<Self, String> {
         serde_json::from_value(merged.clone()).map_err(|e| format!("parameters: {e}"))
+    }
+
+    /// What these parameters ask for that plumb cannot do yet, or cannot do at all. Checked when
+    /// a person registers them: a limit plumb would ignore must not look like one.
+    pub fn unsupported(&self) -> Option<String> {
+        if self.escalation.daily_budget_usd.is_some() {
+            return Some("parameters: plumb does not support escalation.dailyBudgetUsd yet; limits.maxUsd limits each review and audit".into());
+        }
+        if self.learning.replay_max_usd.is_some() {
+            return Some("parameters: plumb does not support learning.replayMaxUsd yet; learning.replaySample limits a replay".into());
+        }
+        if let Some(step) = self.models.keys().find(|s| !STEPS.contains(&s.as_str())) {
+            return Some(format!(
+                "parameters: plumb uses no model for a step {step}; it has {}",
+                STEPS.join(", ")
+            ));
+        }
+        let known = defaults();
+        let known = &known["escalation"]["signalWeights"];
+        if let Some(signal) = self
+            .escalation
+            .signal_weights
+            .keys()
+            .find(|s| known[s.as_str()].is_null())
+        {
+            return Some(format!("parameters: there is no depth signal {signal}"));
+        }
+        None
+    }
+
+    /// Whether the proposer and the verifier are of one provider family though they must not be
+    /// (REVIEW-VERIFIED).
+    pub fn verifier_of_the_same_family(&self) -> bool {
+        let family = |step: &str| self.model(step).map(|m| m.provider.as_str());
+        let several = self
+            .models
+            .values()
+            .any(|m| self.models.values().any(|n| n.provider != m.provider));
+        self.review.verifier_different_family
+            && several
+            && family("propose").is_some()
+            && family("propose") == family("verify")
     }
 
     pub fn model(&self, step: &str) -> Option<&ModelChoice> {
@@ -177,6 +226,50 @@ mod tests {
         assert_eq!(p.weight("size"), 0.5);
         assert_eq!(p.weight("publicSymbols"), 0.3);
         assert_eq!(p.learning.approval, Approval::RiskBased);
+    }
+
+    fn with(layer: Value) -> Result<Parameters, String> {
+        let mut merged = defaults();
+        merge(&mut merged, &layer);
+        Parameters::from_merged(&merged)
+    }
+
+    #[test]
+    fn a_setting_plumb_would_ignore_is_refused() {
+        for layer in [
+            json!({"review": {"maxFindings": 3}}),
+            json!({"reviews": {}}),
+            json!({"models": {"verify": {"provider": "a", "model": "m", "profile": "p", "effort": "low"}}}),
+        ] {
+            assert!(with(layer.clone()).is_err(), "{layer}");
+        }
+        let model = json!({"provider": "a", "model": "m", "profile": "p"});
+        for layer in [
+            json!({"escalation": {"dailyBudgetUsd": 5}}),
+            json!({"learning": {"replayMaxUsd": 5}}),
+            json!({"models": {"embed": model}}),
+            json!({"escalation": {"signalWeights": {"publicSymbol": 0.1}}}),
+        ] {
+            let read = with(layer.clone()).expect("parameters");
+            assert!(read.unsupported().is_some(), "{layer}");
+        }
+        assert_eq!(with(json!({})).expect("parameters").unsupported(), None);
+    }
+
+    #[test]
+    fn the_verifier_is_of_another_family_where_there_is_one() {
+        let models = |propose: &str, verify: &str, critic: &str, required: bool| {
+            let of = |family: &str| json!({"provider": family, "model": "m", "profile": "p"});
+            with(json!({"review": {"verifierDifferentFamily": required},
+                        "models": {"propose": of(propose), "verify": of(verify), "critic": of(critic)}}))
+            .expect("parameters")
+            .verifier_of_the_same_family()
+        };
+        assert!(models("a", "a", "b", true));
+        assert!(!models("a", "b", "b", true));
+        // Only one family to choose from, or a person said it does not matter.
+        assert!(!models("a", "a", "a", true));
+        assert!(!models("a", "a", "b", false));
     }
 
     #[test]
