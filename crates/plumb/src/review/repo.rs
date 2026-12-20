@@ -322,21 +322,22 @@ impl Review {
             effective.parameters.clone(),
             false,
         );
-        let (status, reason_text, findings) = match self
+        let audit = self
             .inner
             .engine
             .audit(&client, &effective, &files, &context)
-            .await
-        {
-            Ok(found) => ("completed", None, found),
-            Err(error) => ("not_completed", Some(reason(&error)), Vec::new()),
+            .await;
+        let status = if audit.failure.is_none() {
+            "completed"
+        } else {
+            "not_completed"
         };
         let mut result = json!({
             "auditId": id, "status": status, "trigger": trigger,
-            "findings": findings.iter().map(Finding::to_json).collect::<Vec<_>>(),
+            "findings": audit.findings.iter().map(Finding::to_json).collect::<Vec<_>>(),
             "cost": client.cost(),
         });
-        if let Some(r) = reason_text {
+        if let Some(r) = audit.failure {
             result["reason"] = json!(r);
         }
         if let Ok(db) = self.inner.store.client().await {

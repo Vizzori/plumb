@@ -1563,6 +1563,7 @@ name = "plumb-testkit"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures",
  "hex",
  "http-body-util",
  "hyper",

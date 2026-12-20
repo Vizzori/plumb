@@ -75,10 +75,18 @@ struct Progress {
     instructions: Vec<Value>,
     verified: Vec<Finding>,
     dropped_unverified: usize,
-    provider_failure: Option<String>,
+    /// Why the review cannot claim to have checked everything, though it went on.
+    failure: Option<String>,
     stop: Option<ModelError>,
     explored: Option<Value>,
     audit: Option<AreaAudit>,
+}
+
+/// What an audit found, and why it cannot claim to have checked everything, if it cannot.
+#[derive(Default)]
+pub struct AuditOutcome {
+    pub findings: Vec<Finding>,
+    pub failure: Option<String>,
 }
 
 /// A verifier's verdict.
@@ -113,6 +121,7 @@ pub fn reason(error: &ModelError) -> String {
         ModelError::Unreachable(cause) => {
             format!("sluice's trusted edge could not be reached ({cause})")
         }
+        ModelError::Unreadable { .. } => format!("{error}"),
         other => format!("a model request failed: {other}"),
     }
 }
@@ -285,7 +294,7 @@ impl Engine {
             (Some(snapshot), true) => callers(&symbols, snapshot, &changed),
             _ => BTreeMap::new(),
         };
-        let candidates = self
+        let proposed = self
             .propose(
                 client,
                 request,
@@ -308,7 +317,11 @@ impl Engine {
                 .cloned()
                 .collect::<Vec<_>>(),
         );
-        for candidate in candidates {
+        if proposed.unreadable > 0 {
+            progress.dropped_unverified += proposed.unreadable;
+            progress.failure = Some(proposed.unreadable_reason());
+        }
+        for candidate in proposed.candidates {
             let Some(content) = heads.get(&candidate.path) else {
                 continue;
             };
@@ -341,9 +354,7 @@ impl Engine {
                 }
                 Err(error) => {
                     progress.dropped_unverified += 1;
-                    progress
-                        .provider_failure
-                        .get_or_insert_with(|| reason(&error));
+                    progress.failure.get_or_insert_with(|| reason(&error));
                 }
             }
         }
@@ -370,7 +381,7 @@ impl Engine {
                 .await
             {
                 progress.explored = Some(
-                    json!({"candidates": found.iter().map(|c| c.claim.clone()).collect::<Vec<_>>()}),
+                    json!({"candidates": found.candidates.iter().map(|c| c.claim.clone()).collect::<Vec<_>>()}),
                 );
             }
         }
@@ -598,7 +609,7 @@ impl Engine {
         further: &BTreeMap<String, String>,
         extended: bool,
         expectations: &[Value],
-    ) -> Result<Vec<Candidate>, ModelError> {
+    ) -> Result<Proposed, ModelError> {
         let mut text = format!(
             "Change {} at revision {}. Depth: {}.\n\nRules by file:\n",
             request.change.id,
@@ -654,7 +665,7 @@ impl Engine {
         effective: &EffectiveRules,
         files: &BTreeMap<String, String>,
         context: &[ContextItem],
-    ) -> Result<Vec<Finding>, ModelError> {
+    ) -> AuditOutcome {
         let files: BTreeMap<String, String> = files
             .iter()
             .map(|(path, text)| (path.clone(), readable_file(path, text)))
@@ -675,16 +686,25 @@ impl Engine {
         }
         text.push_str(&format!("\nFiles:\n{}", prompts::render_files(&files)));
         let (system, schema) = prompts::propose(true);
-        let answer = client.ask(Step::Propose, &system, &text, schema).await?;
-        let mut found = Vec::new();
-        for candidate in parse_candidates(&answer) {
+        let mut audit = AuditOutcome::default();
+        let proposed = match client.ask(Step::Propose, &system, &text, schema).await {
+            Ok(answer) => parse_candidates(&answer),
+            Err(error) => {
+                audit.failure = Some(reason(&error));
+                return audit;
+            }
+        };
+        if proposed.unreadable > 0 {
+            audit.failure = Some(proposed.unreadable_reason());
+        }
+        for candidate in proposed.candidates {
             let Some(content) = files.get(&candidate.path) else {
                 continue;
             };
             if !admissible(&candidate, effective) {
                 continue;
             }
-            let v = self
+            match self
                 .verify(
                     client,
                     &candidate,
@@ -693,19 +713,26 @@ impl Engine {
                     None,
                     effective.parameters.review.second_verification_below,
                 )
-                .await?;
-            if v.confirmed {
-                found.push(Finding {
+                .await
+            {
+                Ok(v) if v.confirmed => audit.findings.push(Finding {
                     id: identity(&candidate, content),
                     severity: candidate.severity(),
                     confidence: candidate.confidence.unwrap_or(v.confidence),
                     evidence: v.evidence,
                     candidate,
-                });
+                }),
+                Ok(_) => {}
+                Err(error) => {
+                    audit.failure.get_or_insert_with(|| reason(&error));
+                    if matches!(error, ModelError::LimitReached(_)) {
+                        break;
+                    }
+                }
             }
         }
-        rank(&mut found);
-        Ok(found)
+        rank(&mut audit.findings);
+        audit
     }
 
     fn finish(
@@ -772,7 +799,7 @@ impl Engine {
             )
         });
 
-        let (status, reason_text, limits) = match (&progress.stop, &progress.provider_failure) {
+        let (status, reason_text, limits) = match (&progress.stop, &progress.failure) {
             (Some(ModelError::LimitReached(limit)), _) => (
                 "not_completed",
                 Some(reason(&ModelError::LimitReached(*limit))),
@@ -830,23 +857,41 @@ impl Engine {
     }
 }
 
-fn parse_candidates(answer: &Value) -> Vec<Candidate> {
-    answer["candidates"]
+/// The candidates of a proposal, and how many more it held that nobody can check.
+struct Proposed {
+    candidates: Vec<Candidate>,
+    unreadable: usize,
+}
+
+impl Proposed {
+    fn unreadable_reason(&self) -> String {
+        format!(
+            "the propose model's answer held {} candidate(s) plumb cannot read",
+            self.unreadable
+        )
+    }
+}
+
+fn parse_candidates(answer: &Value) -> Proposed {
+    let listed = answer["candidates"].as_array().map_or(0, Vec::len);
+    let candidates: Vec<Candidate> = answer["candidates"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|c| serde_json::from_value::<Candidate>(c.clone()).ok())
-        .collect()
+        .filter(|c| c.start_line > 0 && c.start_line <= c.end_line)
+        .collect();
+    Proposed {
+        unreadable: listed - candidates.len(),
+        candidates,
+    }
 }
 
 /// Whether a candidate may become a finding at all: it states a failure, its category is one the
 /// file's rules ask for (REVIEW-CATEGORIES), and it cites no convention rule the file does not
 /// have (RULES-CONVENTIONS).
 fn admissible(candidate: &Candidate, effective: &EffectiveRules) -> bool {
-    if !candidate.states_failure()
-        || candidate.start_line == 0
-        || candidate.end_line < candidate.start_line
-    {
+    if !candidate.states_failure() {
         return false;
     }
     let rules = effective.for_file(&candidate.path);

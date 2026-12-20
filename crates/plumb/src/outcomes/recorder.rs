@@ -226,7 +226,7 @@ impl Outcomes {
                 .into(),
             user: format!("Finding: {}\n\nReply:\n{}", finding.finding["claim"].as_str().unwrap_or(""), sanitize(text)),
             schema: json!({"type": "object", "required": ["class"], "properties": {
-                "class": {"enum": ["agreed", "falsePositive", "minor", "convention", "later", "question"]}, "argument": {"type": "boolean"}}}),
+                "class": {"type": "string", "enum": step_call::REPLY_CLASSES}, "argument": {"type": "boolean"}}}),
         };
         let answer = self
             .inner
@@ -234,7 +234,8 @@ impl Outcomes {
             .send(call.request())
             .await
             .map_err(|e| PortError::Failed(e.to_string()))?;
-        let answer = step_call::answer(&answer, Step::Classify);
+        let answer = step_call::answer(&answer, Step::Classify)
+            .map_err(|e| PortError::Failed(e.to_string()))?;
         Ok((
             answer["class"].as_str().unwrap_or("question").to_string(),
             answer["argument"] == true,

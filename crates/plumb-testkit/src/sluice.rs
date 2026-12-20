@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use futures::{StreamExt, stream};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -68,6 +69,16 @@ pub enum Reply {
     Tool(Value),
     /// A Messages answer with this input and these token counts.
     ToolWithUsage(Value, u64, u64),
+    /// A whole Messages answer, for one no step can use: plain text, a refusal, a cut-off one.
+    Message(Value),
+    /// Exactly this status, these headers and this body.
+    Raw {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: String,
+    },
+    /// The start of a good answer, and then a connection that breaks.
+    BreaksOff(String),
     /// sluice's refusal.
     Error {
         status: u16,
@@ -77,6 +88,26 @@ pub enum Reply {
 }
 
 impl Reply {
+    /// The model answered in plain text instead of using its tool.
+    pub fn text(text: &str) -> Self {
+        Self::Message(
+            json!({"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}),
+        )
+    }
+
+    /// The model refused.
+    pub fn refusal() -> Self {
+        Self::Message(json!({"content": [], "stop_reason": "refusal"}))
+    }
+
+    /// The model's answer, cut off at the token limit after this much of the tool's input.
+    pub fn cut_off(tool: &str, input: Value) -> Self {
+        Self::Message(json!({
+            "content": [{"type": "tool_use", "id": "toolu_fake_cut", "name": tool, "input": input}],
+            "stop_reason": "max_tokens",
+        }))
+    }
+
     pub fn error(status: u16, code: &str) -> Self {
         Self::Error {
             status,
@@ -408,6 +439,42 @@ fn render(request: &Recorded, reply: &Reply) -> Response {
     match reply {
         Reply::Tool(input) => tool_answer(input, 1000, 200),
         Reply::ToolWithUsage(input, i, o) => tool_answer(input, *i, *o),
+        Reply::Message(message) => {
+            let mut body = json!({
+                "id": format!("msg_fake_{}", uuid::Uuid::new_v4().simple()),
+                "type": "message",
+                "role": "assistant",
+                "model": request.model(),
+                "usage": {"input_tokens": 1000, "output_tokens": 200},
+            });
+            for (key, value) in message.as_object().into_iter().flatten() {
+                body[key] = value.clone();
+            }
+            (StatusCode::OK, axum::Json(body)).into_response()
+        }
+        Reply::Raw {
+            status,
+            headers,
+            body,
+        } => {
+            let mut response =
+                (StatusCode::from_u16(*status).expect("status"), body.clone()).into_response();
+            for (name, value) in headers {
+                response
+                    .headers_mut()
+                    .insert(*name, value.parse().expect("header value"));
+            }
+            response
+        }
+        Reply::BreaksOff(start) => {
+            let start = Ok(Bytes::from(start.clone()));
+            let rest = async {
+                // Long enough for the start to be on its way.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Err(std::io::Error::other("the connection broke"))
+            };
+            Body::from_stream(stream::iter([start]).chain(stream::once(rest))).into_response()
+        }
         Reply::Error {
             status,
             code,

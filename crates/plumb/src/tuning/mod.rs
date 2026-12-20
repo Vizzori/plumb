@@ -329,14 +329,15 @@ impl Tuning {
                 group.people,
                 group.paths.join(", ")
             ),
-            schema: json!({"type": "object", "required": ["verdict"], "properties": {"verdict": {"enum": ["accept", "reject"]}, "reason": {"type": "string"}}}),
+            schema: json!({"type": "object", "required": ["verdict"], "properties": {"verdict": {"type": "string", "enum": step_call::CRITIC_VERDICTS}, "reason": {"type": "string"}}}),
         };
         let answer = self
             .model
             .send(call.request())
             .await
             .map_err(|e| PortError::Failed(e.to_string()))?;
-        let answer = step_call::answer(&answer, Step::Critic);
+        let answer = step_call::answer(&answer, Step::Critic)
+            .map_err(|e| PortError::Failed(e.to_string()))?;
         Ok((answer["verdict"] == "reject").then(|| {
             answer["reason"]
                 .as_str()

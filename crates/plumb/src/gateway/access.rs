@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::{
     CallLogEntry, CallOutcome, JobLimits, Limit, ModelAnswer, ModelError, ModelPort, ModelRequest,
+    tool_input,
 };
 use crate::config::{DeploymentConfig, ModelPrice};
 use crate::port::PortError;
@@ -42,16 +43,15 @@ CREATE TABLE IF NOT EXISTS gateway.calls (
     cost_usd double precision NOT NULL DEFAULT 0,
     replay boolean NOT NULL DEFAULT false
 );
+ALTER TABLE gateway.calls ADD COLUMN IF NOT EXISTS usable boolean NOT NULL DEFAULT true;
 CREATE INDEX IF NOT EXISTS calls_by_job ON gateway.calls (job, id);
 CREATE INDEX IF NOT EXISTS calls_by_request ON gateway.calls (organization, project, request_hash, id);
 ";
 
-/// The request formats sluice passes through, and the path each is served on.
-const FORMATS: [(&str, &str); 3] = [
-    ("messages", "/v1/messages"),
-    ("responses", "/v1/responses"),
-    ("chat_completions", "/v1/chat/completions"),
-];
+/// The request formats plumb speaks, and the path sluice serves each on. sluice passes through
+/// `responses` and `chat_completions` too, but every request plumb builds and every answer it
+/// reads is in the Messages format, so a profile that names another one is refused.
+const FORMATS: [(&str, &str); 1] = [("messages", "/v1/messages")];
 
 /// A connection profile resolved at start: its format and an HTTPS client that presents the
 /// edge's client certificate. Deliberately not `Debug`: it holds the certificate.
@@ -95,8 +95,8 @@ impl ModelAccess {
         let mut routes = BTreeMap::new();
         for (name, profile) in &config.sluice.profiles {
             let supported = FORMATS.iter().any(|(f, _)| *f == profile.format);
-            // A profile in a format sluice does not pass through is kept, so each request that
-            // names it fails fast with its own error instead of falling back elsewhere.
+            // A profile in a format plumb does not speak is kept, so each request that names it
+            // fails fast with its own error instead of falling back elsewhere.
             let client = if supported {
                 let pem = secret::resolve(&profile.client_certificate_ref).map_err(|_| {
                     format!("connection profile {name}: its client certificate cannot be read")
@@ -202,6 +202,7 @@ impl ModelAccess {
         response: Option<&Value>,
         tokens: (i64, i64),
         cost: f64,
+        usable: bool,
     ) -> Result<(), ModelError> {
         let client = self
             .store
@@ -211,8 +212,8 @@ impl ModelAccess {
         client
             .execute(
                 "INSERT INTO gateway.calls (organization, project, job, step, model, attempt, status, sluice_code, refused_limit,
-                    request_hash, response, input_tokens, output_tokens, cost_usd, replay)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                    request_hash, response, input_tokens, output_tokens, cost_usd, replay, usable)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
                 &[
                     &a.project.organization,
                     &a.project.project,
@@ -229,6 +230,7 @@ impl ModelAccess {
                     &tokens.1,
                     &cost,
                     &a.replay,
+                    &usable,
                 ],
             )
             .await
@@ -252,7 +254,7 @@ impl ModelAccess {
         let rows = client
             .query(
                 "SELECT response, input_tokens, output_tokens FROM gateway.calls
-                 WHERE organization = $1 AND project = $2 AND request_hash = $3 AND status = 200 AND NOT replay ORDER BY id",
+                 WHERE organization = $1 AND project = $2 AND request_hash = $3 AND status = 200 AND usable AND NOT replay ORDER BY id",
                 &[&project.organization, &project.project, &hash],
             )
             .await
@@ -356,6 +358,7 @@ impl ModelPort for ModelAccess {
                 Some(&response),
                 (input, output),
                 0.0,
+                true,
             )
             .await?;
             self.spend(&job, (input + output) as u64, 0.0);
@@ -381,37 +384,39 @@ impl ModelPort for ModelAccess {
                     None,
                     (0, 0),
                     0.0,
+                    false,
                 )
                 .await?;
                 return Err(ModelError::LimitReached(limit));
             }
-            let mut call = client
+            let call = client
                 .post(format!("{}{path}", self.edge))
                 .header("content-type", "application/json")
                 .header("Sluice-Team", &team)
+                .header("anthropic-version", "2023-06-01")
                 .body(body.clone());
-            if route.format == "messages" {
-                call = call.header("anthropic-version", "2023-06-01");
-            }
-            let (status, answer, retry_after) = match call.send().await {
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    let retry_after = response
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<u64>().ok());
-                    let text = response.text().await.unwrap_or_default();
-                    (
-                        status,
-                        serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
-                        retry_after,
-                    )
-                }
+            let exchange = async {
+                let response = call.send().await?;
+                let status = response.status().as_u16();
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                Ok::<_, reqwest::Error>((status, response.text().await?, retry_after))
+            };
+            let (status, answer, retry_after) = match exchange.await {
+                Ok((status, text, retry_after)) => (
+                    status,
+                    serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
+                    retry_after,
+                ),
                 Err(error) => {
                     // The error names the edge, never the certificate.
                     let cause = if error.is_timeout() {
                         "timed out"
+                    } else if error.is_body() || error.is_decode() {
+                        "its answer broke off"
                     } else {
                         "connection failed"
                     };
@@ -424,6 +429,7 @@ impl ModelPort for ModelAccess {
                         None,
                         (0, 0),
                         0.0,
+                        false,
                     )
                     .await?;
                     if attempt < attempts {
@@ -434,6 +440,10 @@ impl ModelPort for ModelAccess {
                 }
             };
             if status == 200 {
+                // Kept in the log, but never replayed as if it answered the step.
+                let usable = request.body["tool_choice"]["name"]
+                    .as_str()
+                    .is_none_or(|tool| tool_input(&answer, tool).is_ok());
                 let (input, output) = usage(&answer);
                 let cost = self.cost(&model, input, output);
                 self.log(
@@ -445,6 +455,7 @@ impl ModelPort for ModelAccess {
                     Some(&answer),
                     (input as i64, output as i64),
                     cost,
+                    usable,
                 )
                 .await?;
                 self.spend(&job, input + output, cost);
@@ -472,6 +483,7 @@ impl ModelPort for ModelAccess {
                 None,
                 (0, 0),
                 0.0,
+                false,
             )
             .await?;
             let retryable = status == 429 || status >= 500;

@@ -102,6 +102,31 @@ pub struct ModelAnswer {
     pub cost_usd: f64,
 }
 
+/// The input of `tool`, the tool a request forced, if the model's answer holds it whole. A
+/// refusal, an answer in plain text and one cut off at the token limit come back as a success of
+/// the request; none of them is an answer to the step.
+pub fn tool_input<'a>(
+    body: &'a serde_json::Value,
+    tool: &str,
+) -> Result<&'a serde_json::Value, &'static str> {
+    let Some(content) = body["content"].as_array() else {
+        return Err("it is not a Messages answer");
+    };
+    match body["stop_reason"].as_str() {
+        Some("max_tokens" | "model_context_window_exceeded") => {
+            return Err("it was cut off at the token limit");
+        }
+        Some("refusal") => return Err("the model refused to answer"),
+        _ => {}
+    }
+    content
+        .iter()
+        .find(|b| b["type"] == "tool_use" && b["name"] == tool)
+        .map(|b| &b["input"])
+        .filter(|input| input.is_object())
+        .ok_or("it does not use the tool plumb asked for")
+}
+
 /// Why a model request failed. `code()` is the stable code a caller branches on.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum ModelError {
@@ -109,7 +134,7 @@ pub enum ModelError {
     Incomplete(&'static str),
     #[error("no connection profile named {0}")]
     ProfileUnknown(String),
-    #[error("sluice does not pass through the request format {0}")]
+    #[error("plumb cannot speak the request format {0}; it speaks messages")]
     FormatUnsupported(String),
     #[error("the job reached its {0:?} limit")]
     LimitReached(Limit),
@@ -123,6 +148,10 @@ pub enum ModelError {
     NoPayingTeam(String),
     #[error("sluice's trusted edge cannot be reached: {0}")]
     Unreachable(String),
+    /// sluice answered, but a step cannot use what the model said. Never retried, never taken
+    /// for an answer that found nothing.
+    #[error("the {step} model's answer cannot be used: {cause}")]
+    Unreadable { step: &'static str, cause: String },
     #[error("{0}")]
     Failed(String),
 }
@@ -138,6 +167,7 @@ impl ModelError {
             Self::Sluice { code, .. } => code.clone(),
             Self::NoPayingTeam(_) => "paying_team_unknown".into(),
             Self::Unreachable(_) => "sluice_unreachable".into(),
+            Self::Unreadable { .. } => "answer_unreadable".into(),
             Self::Failed(_) => "model_access_failed".into(),
         }
     }

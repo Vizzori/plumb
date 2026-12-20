@@ -16,6 +16,10 @@ name = "acceptance"
 path = "tests/acceptance/main.rs"
 harness = false
 
+[[test]]
+name = "service"
+path = "tests/service/main.rs"
+
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true

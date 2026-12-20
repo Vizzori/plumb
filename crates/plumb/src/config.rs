@@ -93,7 +93,8 @@ pub struct SluiceConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionProfile {
-    /// `messages`, `responses` or `chat_completions`.
+    /// `messages`, the only format plumb speaks yet. sluice also passes through `responses` and
+    /// `chat_completions`; a request under a profile that names one is refused.
     pub format: String,
     /// A PEM holding the certificate and its key.
     pub client_certificate_ref: String,

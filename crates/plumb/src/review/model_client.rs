@@ -72,7 +72,7 @@ impl ModelClient {
             usage.usd += answer.cost_usd;
             usage.steps += 1;
         }
-        Ok(step_call::answer(&answer, step))
+        step_call::answer(&answer, step)
     }
 
     /// The contract's `Cost`. A replay leaves out the wall time, so the same inputs give the
