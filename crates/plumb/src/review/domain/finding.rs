@@ -178,13 +178,17 @@ pub fn enclosing_function(content: &str, line: u32) -> Option<(String, u32, u32)
 /// (REVIEW-INTRODUCED-ONLY): its lines are in a hunk, or its enclosing function is edited or
 /// newly called by the change, or the file shows no function to tell.
 pub fn introduced(candidate: &Candidate, content: &str, diff: &DiffMap, added_text: &str) -> bool {
-    if diff.covers(&candidate.path, candidate.start_line, candidate.end_line) {
+    if diff
+        .head
+        .covers(&candidate.path, candidate.start_line, candidate.end_line)
+    {
         return true;
     }
     let Some((name, from, to)) = enclosing_function(content, candidate.start_line) else {
         return true;
     };
-    diff.changed_lines(&candidate.path)
+    diff.head
+        .changed_lines(&candidate.path)
         .iter()
         .any(|l| (from..=to).contains(l))
         || added_text.contains(&format!("{name}("))

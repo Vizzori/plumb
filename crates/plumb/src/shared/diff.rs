@@ -1,61 +1,146 @@
-//! Unified diffs: which head-side lines of each file a diff shows, and diffs between two texts.
+//! Unified diffs: which lines of each file a diff shows on either side, and diffs between two
+//! texts.
 
 use std::collections::BTreeMap;
 
-/// The head-side line ranges each file's hunks cover, and the lines they add or change.
-#[derive(Debug, Clone, Default)]
-pub struct DiffMap {
+/// What one line of a diff is. Inside a hunk the header's line counts decide, never the line's
+/// text: an added line that reads `++ /dev/null` is code, not a file header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Header,
+    Hunk,
+    Context,
+    Added,
+    Removed,
+}
+
+/// One line of a diff, with where it is. `old` and `new` are its 1-based line numbers before and
+/// after the change; each counts only for the kinds that exist on that side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffLine<'a> {
+    pub kind: LineKind,
+    pub old_path: Option<&'a str>,
+    pub new_path: Option<&'a str>,
+    pub old: u32,
+    pub new: u32,
+    /// The line as the diff has it, with its prefix.
+    pub raw: &'a str,
+}
+
+impl<'a> DiffLine<'a> {
+    /// The line's text in the file it is from.
+    pub fn text(&self) -> &'a str {
+        match self.kind {
+            LineKind::Header | LineKind::Hunk => self.raw,
+            _ => self.raw.get(1..).unwrap_or(""),
+        }
+    }
+}
+
+/// `start,count` of one side of a hunk header; a missing count is 1.
+fn range(part: &str) -> (u32, u32) {
+    let mut numbers = part.split(',');
+    let start = numbers.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let count = match numbers.next() {
+        Some(text) => text.parse().unwrap_or(0),
+        None => 1,
+    };
+    (start, count)
+}
+
+/// The old and new ranges of `@@ -a,b +c,d @@`, or none when the line is not a hunk header.
+fn hunk_header(raw: &str) -> Option<((u32, u32), (u32, u32))> {
+    let mut parts = raw.strip_prefix("@@ ")?.split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    Some((range(old), range(new)))
+}
+
+fn header_path<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let path = text.trim();
+    (path != "/dev/null").then(|| path.strip_prefix(prefix).unwrap_or(path))
+}
+
+/// Read a diff line by line.
+pub fn read(diff: &str) -> Vec<DiffLine<'_>> {
+    let mut out = Vec::new();
+    let (mut old_path, mut new_path) = (None, None);
+    let (mut old, mut new) = (0u32, 0u32);
+    let (mut old_left, mut new_left) = (0u32, 0u32);
+    for raw in diff.lines() {
+        let mut line = DiffLine {
+            kind: LineKind::Header,
+            old_path,
+            new_path,
+            old,
+            new,
+            raw,
+        };
+        if old_left > 0 || new_left > 0 {
+            let kind = match raw.as_bytes().first() {
+                Some(b'+') if new_left > 0 => Some(LineKind::Added),
+                Some(b'-') if old_left > 0 => Some(LineKind::Removed),
+                // Some tools drop the single space of an empty context line.
+                Some(b' ') | None => Some(LineKind::Context),
+                Some(b'\\') => {
+                    out.push(line);
+                    continue;
+                }
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                line.kind = kind;
+                if kind != LineKind::Added {
+                    old = old.saturating_add(1);
+                    old_left = old_left.saturating_sub(1);
+                }
+                if kind != LineKind::Removed {
+                    new = new.saturating_add(1);
+                    new_left = new_left.saturating_sub(1);
+                }
+                out.push(line);
+                continue;
+            }
+            // The hunk is shorter than its header says; read on as headers.
+            (old_left, new_left) = (0, 0);
+        }
+        if let Some((o, n)) = hunk_header(raw) {
+            ((old, old_left), (new, new_left)) = (o, n);
+            line.kind = LineKind::Hunk;
+        } else if raw.starts_with("diff --git") {
+            (old_path, new_path) = (None, None);
+        } else if let Some(path) = raw.strip_prefix("--- ") {
+            old_path = header_path(path, "a/");
+        } else if let Some(path) = raw.strip_prefix("+++ ") {
+            new_path = header_path(path, "b/");
+        }
+        line.old_path = old_path;
+        line.new_path = new_path;
+        (line.old, line.new) = (old, new);
+        out.push(line);
+    }
+    out
+}
+
+/// Every line the diff adds, as text of the changed files.
+pub fn added_text(diff: &str) -> String {
+    read(diff)
+        .iter()
+        .filter(|l| l.kind == LineKind::Added)
+        .map(|l| l.text())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The line ranges each file's hunks cover on one side, and the lines that exist only there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiffSide {
     pub hunks: BTreeMap<String, Vec<(u32, u32)>>,
     pub changed: BTreeMap<String, Vec<u32>>,
 }
 
-impl DiffMap {
-    pub fn parse(diff: &str) -> Self {
-        let mut map = Self::default();
-        let mut file: Option<String> = None;
-        let mut line = 0u32;
-        for raw in diff.lines() {
-            if let Some(path) = raw.strip_prefix("+++ ") {
-                let path = path.trim();
-                file = (path != "/dev/null")
-                    .then(|| path.strip_prefix("b/").unwrap_or(path).to_string());
-                continue;
-            }
-            if raw.starts_with("--- ") || raw.starts_with("diff --git") {
-                continue;
-            }
-            if let Some(header) = raw.strip_prefix("@@") {
-                // @@ -a,b +c,d @@
-                let plus = header
-                    .split_whitespace()
-                    .find(|p| p.starts_with('+'))
-                    .unwrap_or("+0");
-                let mut parts = plus[1..].split(',');
-                let start: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let count: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-                line = start;
-                if let Some(f) = &file {
-                    let end = if count == 0 { start } else { start + count - 1 };
-                    map.hunks
-                        .entry(f.clone())
-                        .or_default()
-                        .push((start.max(1), end.max(1)));
-                }
-                continue;
-            }
-            let Some(f) = &file else { continue };
-            if raw.starts_with('+') {
-                map.changed.entry(f.clone()).or_default().push(line);
-                line += 1;
-            } else if raw.starts_with('-') || raw.starts_with('\\') {
-            } else {
-                line += 1;
-            }
-        }
-        map
-    }
-
-    /// Whether lines `start..=end` of `path`, head side, lie inside one of its hunks.
+impl DiffSide {
+    /// Whether lines `start..=end` of `path` lie inside one of its hunks.
     pub fn covers(&self, path: &str, start: u32, end: u32) -> bool {
         self.hunks
             .get(path)
@@ -64,6 +149,64 @@ impl DiffMap {
 
     pub fn changed_lines(&self, path: &str) -> &[u32] {
         self.changed.get(path).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn hunk(&mut self, path: &str, (start, count): (u32, u32)) {
+        let end = start.saturating_add(count.saturating_sub(1));
+        self.hunks
+            .entry(path.to_string())
+            .or_default()
+            .push((start.max(1), end.max(1)));
+    }
+
+    fn line(&mut self, path: &str, line: u32) {
+        self.changed.entry(path.to_string()).or_default().push(line);
+    }
+}
+
+/// What a diff shows: the head side, and the base side for code the change removes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiffMap {
+    pub head: DiffSide,
+    /// By the path before the change and, when the change renames the file, by the new one too.
+    pub base: DiffSide,
+}
+
+impl DiffMap {
+    pub fn parse(diff: &str) -> Self {
+        let mut map = Self::default();
+        for line in read(diff) {
+            let renamed = line.new_path.filter(|n| Some(*n) != line.old_path);
+            let base_paths = line
+                .old_path
+                .into_iter()
+                .chain(renamed.filter(|_| line.old_path.is_some()));
+            match line.kind {
+                LineKind::Hunk => {
+                    let Some((old, new)) = hunk_header(line.raw) else {
+                        continue;
+                    };
+                    if let Some(path) = line.new_path {
+                        map.head.hunk(path, new);
+                    }
+                    for path in base_paths {
+                        map.base.hunk(path, old);
+                    }
+                }
+                LineKind::Added => {
+                    if let Some(path) = line.new_path {
+                        map.head.line(path, line.new);
+                    }
+                }
+                LineKind::Removed => {
+                    for path in base_paths {
+                        map.base.line(path, line.old);
+                    }
+                }
+                LineKind::Header | LineKind::Context => {}
+            }
+        }
+        map
     }
 }
 
@@ -98,9 +241,55 @@ mod tests {
             Some("1\n2\n3\n4\nX\n6\n7\n8\n9\n10\n"),
         );
         let map = DiffMap::parse(&diff);
-        assert_eq!(map.changed_lines("a.rs"), &[5]);
-        assert!(map.covers("a.rs", 5, 5));
-        assert!(map.covers("a.rs", 2, 8));
-        assert!(!map.covers("a.rs", 9, 10));
+        for side in [&map.head, &map.base] {
+            assert_eq!(side.changed_lines("a.rs"), &[5]);
+            assert!(side.covers("a.rs", 5, 5));
+            assert!(side.covers("a.rs", 2, 8));
+            assert!(!side.covers("a.rs", 9, 10));
+        }
+    }
+
+    #[test]
+    fn a_line_that_looks_like_a_header_is_still_code() {
+        // `++ /dev/null` added and `-- old` removed read as `+++ /dev/null` and `--- old`.
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n x\n--- old\n+++ /dev/null\n@@ -20,1 +20,2 @@\n y\n+late\n";
+        let map = DiffMap::parse(diff);
+        assert_eq!(map.head.changed_lines("a.rs"), &[2, 21]);
+        assert_eq!(map.base.changed_lines("a.rs"), &[2]);
+        assert!(map.head.covers("a.rs", 21, 21));
+        assert_eq!(added_text(diff), "++ /dev/null\nlate");
+    }
+
+    #[test]
+    fn a_deleted_file_has_only_a_base_side() {
+        let diff = unified("gone.rs", Some("a\nb\n"), None);
+        let map = DiffMap::parse(&diff);
+        assert!(map.base.covers("gone.rs", 1, 2));
+        assert_eq!(map.base.changed_lines("gone.rs"), &[1, 2]);
+        assert!(map.head.hunks.is_empty());
+    }
+
+    #[test]
+    fn a_renamed_file_is_found_by_either_path_before_the_change() {
+        let diff = "diff --git a/old.rs b/new.rs\nrename from old.rs\nrename to new.rs\n--- a/old.rs\n+++ b/new.rs\n@@ -3,1 +3,1 @@\n-a\n+b\n";
+        let map = DiffMap::parse(diff);
+        assert!(map.base.covers("old.rs", 3, 3) && map.base.covers("new.rs", 3, 3));
+        assert!(map.head.covers("new.rs", 3, 3) && !map.head.covers("old.rs", 3, 3));
+    }
+
+    #[test]
+    fn absurd_headers_do_not_overflow() {
+        let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -4294967295,4294967295 +4294967295,3 @@\n x\n+y\n+z\n@@ nonsense @@\n+w\n";
+        let map = DiffMap::parse(diff);
+        assert!(map.head.covers("a.rs", u32::MAX, u32::MAX));
+        assert_eq!(map.head.changed_lines("a.rs").len(), 2);
+    }
+
+    #[test]
+    fn empty_context_lines_and_missing_newlines_keep_the_count() {
+        let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,4 @@\n a\n\n-b\n\\ No newline at end of file\n+c\n+d\n\\ No newline at end of file\n";
+        let map = DiffMap::parse(diff);
+        assert_eq!(map.head.changed_lines("a.rs"), &[3, 4]);
+        assert_eq!(map.base.changed_lines("a.rs"), &[3]);
     }
 }

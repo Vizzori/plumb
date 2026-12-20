@@ -17,7 +17,7 @@ use crate::contract::{ContextItem, ReviewRequest};
 use crate::gateway::{ModelError, ModelPort, Step};
 use crate::project::{ProjectRef, RecordDigest};
 use crate::rules::EffectiveRules;
-use crate::shared::diff::DiffMap;
+use crate::shared::diff::{DiffMap, added_text};
 use crate::shared::rng::Rng;
 use crate::shared::text::{digest, sanitize, urls};
 
@@ -135,15 +135,10 @@ fn changed_symbols(diff: &str) -> Vec<String> {
     let pattern =
         regex::Regex::new(r"\b(?:fn|function|def)\s+([A-Za-z_][A-Za-z0-9_]*)").expect("regex");
     let mut out: Vec<String> = Vec::new();
-    for line in diff
-        .lines()
-        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-    {
-        for cap in pattern.captures_iter(line) {
-            let name = cap[1].to_string();
-            if !out.contains(&name) {
-                out.push(name);
-            }
+    for cap in pattern.captures_iter(&added_text(diff)) {
+        let name = cap[1].to_string();
+        if !out.contains(&name) {
+            out.push(name);
         }
     }
     out
@@ -314,13 +309,7 @@ impl Engine {
 
         // Verification.
         let diff = DiffMap::parse(&request.change.diff);
-        let added: String = request
-            .change
-            .diff
-            .lines()
-            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let added = added_text(&request.change.diff);
         let approved: String = prompts::render_context(
             &request
                 .context
@@ -786,7 +775,7 @@ impl Engine {
         kept.truncate(limit);
         let diff = DiffMap::parse(&request.change.diff);
         let (placed, unplaced): (Vec<&Finding>, Vec<&Finding>) = kept.iter().partition(|f| {
-            diff.covers(
+            diff.head.covers(
                 &f.candidate.path,
                 f.candidate.start_line,
                 f.candidate.end_line,
