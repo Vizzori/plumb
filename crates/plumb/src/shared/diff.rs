@@ -173,6 +173,13 @@ pub struct DiffMap {
 }
 
 impl DiffMap {
+    pub fn side(&self, side: Side) -> &DiffSide {
+        match side {
+            Side::Head => &self.head,
+            Side::Base => &self.base,
+        }
+    }
+
     pub fn parse(diff: &str) -> Self {
         let mut map = Self::default();
         for line in read(diff) {
@@ -207,6 +214,84 @@ impl DiffMap {
             }
         }
         map
+    }
+}
+
+/// The head of `path`, from its base and the diff; none when the diff does not fit the base.
+pub fn head_from_base(diff: &[DiffLine<'_>], path: &str, base: &str) -> Option<String> {
+    let of_file: Vec<_> = diff.iter().filter(|l| l.new_path == Some(path)).collect();
+    other_side(&of_file, base, LineKind::Removed)
+}
+
+/// The base of `path`, its path before the change, from its head and the diff.
+pub fn base_from_head(diff: &[DiffLine<'_>], path: &str, head: &str) -> Option<String> {
+    let of_file: Vec<_> = diff.iter().filter(|l| l.old_path == Some(path)).collect();
+    other_side(&of_file, head, LineKind::Added)
+}
+
+/// Walk the hunks over the side at hand: its own lines, of kind `dropped`, go, and the other
+/// side's come in. Without a hunk there is nothing to tell the sides apart by.
+fn other_side(diff: &[&DiffLine<'_>], have: &str, dropped: LineKind) -> Option<String> {
+    let have: Vec<&str> = have.lines().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut at = 0;
+    let mut hunks = 0;
+    for line in diff {
+        match line.kind {
+            LineKind::Header => {}
+            LineKind::Hunk => {
+                let (old, new) = hunk_header(line.raw)?;
+                let (start, count) = if dropped == LineKind::Removed {
+                    old
+                } else {
+                    new
+                };
+                // A side without lines is named by the line before it.
+                let until = (if count == 0 {
+                    start
+                } else {
+                    start.checked_sub(1)?
+                }) as usize;
+                out.extend(have.get(at..until)?);
+                at = until;
+                hunks += 1;
+            }
+            kind if kind == dropped || kind == LineKind::Context => {
+                if have.get(at) != Some(&line.text()) {
+                    return None;
+                }
+                at += 1;
+                if kind == LineKind::Context {
+                    out.push(line.text());
+                }
+            }
+            _ => out.push(line.text()),
+        }
+    }
+    if hunks == 0 {
+        return None;
+    }
+    out.extend(&have[at..]);
+    Some(if out.is_empty() {
+        String::new()
+    } else {
+        out.join("\n") + "\n"
+    })
+}
+
+/// The side of a change a line is on: the code after it, or the code before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Head,
+    Base,
+}
+
+impl Side {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Head => "head",
+            Self::Base => "base",
+        }
     }
 }
 
@@ -283,6 +368,21 @@ mod tests {
         let map = DiffMap::parse(diff);
         assert!(map.head.covers("a.rs", u32::MAX, u32::MAX));
         assert_eq!(map.head.changed_lines("a.rs").len(), 2);
+    }
+
+    #[test]
+    fn either_side_follows_from_the_other_and_the_diff() {
+        let base: String = (1..=30).map(|n| format!("{n}\n")).collect();
+        let head = base
+            .replace("\n3\n", "\nthree\n")
+            .replace("\n20\n", "\n")
+            .replace("\n28\n", "\n28\nnew\n");
+        let diff = unified("a.rs", Some(&base), Some(&head));
+        let lines = read(&diff);
+        assert_eq!(head_from_base(&lines, "a.rs", &base), Some(head.clone()));
+        assert_eq!(base_from_head(&lines, "a.rs", &head), Some(base.clone()));
+        assert_eq!(base_from_head(&lines, "a.rs", &base), None);
+        assert_eq!(head_from_base(&lines, "b.rs", &base), None);
     }
 
     #[test]

@@ -422,3 +422,133 @@ async fn an_audit_keeps_what_it_verified_and_names_what_it_could_not() {
     assert_eq!(outcome.findings[0].candidate.claim, "second");
     assert!(outcome.failure.expect("failure").contains("refused"));
 }
+
+// --- Files whose text is not in the request, and code the change removes
+
+const GUARDED: &str = "fn f(i: usize) {\n    check(i);\n    v[i]\n}\n";
+const UNGUARDED: &str = "fn f(i: usize) {\n    v[i]\n}\n";
+
+fn snapshot(files: &[(&str, &str)]) -> Snapshots {
+    Snapshots(Ok(files
+        .iter()
+        .map(|(path, text)| (path.to_string(), text.to_string()))
+        .collect()))
+}
+
+/// A request for `src/a.rs` that names a snapshot and leaves both sides of the file out.
+fn without_texts() -> Value {
+    let mut request = request(&[("src/a.rs", "modified", Some(GUARDED), Some(UNGUARDED))]);
+    let file = request["change"]["files"][0].as_object_mut().expect("file");
+    file.remove("base");
+    file.remove("head");
+    request["change"]["snapshot"] = json!({"digest": "sha256:1"});
+    request
+}
+
+fn proposing(candidates: Value) -> Arc<Script> {
+    let model = Arc::new(Script::default());
+    model.tool(Step::Propose, json!({"candidates": candidates}));
+    model
+}
+
+async fn with_snapshot(model: &Arc<Script>, files: Snapshots, request: Value) -> Value {
+    review_with(model, files, request, effective(json!({})))
+        .await
+        .result
+}
+
+#[tokio::test]
+async fn a_head_the_request_leaves_out_is_read_from_the_snapshot() {
+    let model = proposing(json!([candidate("src/a.rs", 2, "indexes unchecked")]));
+    let files = snapshot(&[("src/a.rs", UNGUARDED)]);
+    let result = with_snapshot(&model, files, without_texts()).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(claims(&result), ["indexes unchecked"], "{result}");
+    assert_eq!(result["counts"]["filesReviewed"], 1, "{result}");
+}
+
+#[tokio::test]
+async fn a_file_nobody_has_the_text_of_is_named_and_not_counted_as_reviewed() {
+    let files = || snapshot(&[("src/other.rs", "x\n")]);
+    let quiet = with_snapshot(&Arc::default(), files(), without_texts()).await;
+    assert_eq!(quiet["counts"]["filesReviewed"], 0, "{quiet}");
+    let note = quiet["missingContext"][0].as_str().expect("note");
+    assert!(note.contains("src/a.rs"), "{quiet}");
+
+    let model = proposing(json!([candidate("src/a.rs", 2, "unchecked")]));
+    let found = with_snapshot(&model, files(), without_texts()).await;
+    assert_eq!(found["status"], "not_completed", "{found}");
+    assert_eq!(found["counts"]["droppedUnverified"], 1, "{found}");
+    let reason = found["reason"].as_str().expect("reason");
+    assert!(reason.contains("src/a.rs"), "{found}");
+}
+
+#[tokio::test]
+async fn a_defect_in_what_the_change_removes_is_placed_on_the_base_side() {
+    let mut guard = candidate("src/a.rs", 2, "drops the bounds check");
+    guard["side"] = json!("base");
+    let model = proposing(json!([guard]));
+    let request = request(&[("src/a.rs", "modified", Some(GUARDED), Some(UNGUARDED))]);
+    let result = review(&model, request).await;
+    assert_eq!(claims(&result), ["drops the bounds check"], "{result}");
+    assert_eq!(
+        result["findings"][0]["location"],
+        json!({"path": "src/a.rs", "side": "base", "startLine": 2, "endLine": 2})
+    );
+    let verified = &model.texts(Step::Verify)[0];
+    assert!(
+        verified.contains("check(i);") && verified.contains("after the change:\nfn f"),
+        "{verified}"
+    );
+}
+
+#[tokio::test]
+async fn a_defect_in_a_deleted_file_is_checked_against_the_deleted_code() {
+    // The proposer names no side, and the request has only the diff of the deletion.
+    let model = proposing(json!([candidate("src/a.rs", 2, "deletes the only check")]));
+    let mut request = request(&[("src/a.rs", "deleted", Some(GUARDED), None)]);
+    request["change"]["files"][0]
+        .as_object_mut()
+        .expect("file")
+        .remove("base");
+    let result = review(&model, request).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(claims(&result), ["deletes the only check"], "{result}");
+    assert_eq!(result["findings"][0]["location"]["side"], "base");
+    assert_eq!(result["counts"]["filesReviewed"], 1, "{result}");
+}
+
+#[tokio::test]
+async fn code_the_change_leaves_alone_is_not_its_defect_on_the_base_side_either() {
+    let far: String = (1..=20).map(|n| format!("    line({n});\n")).collect();
+    let (base, head) = (
+        format!("{GUARDED}fn g() {{\n{far}}}\n"),
+        format!("{UNGUARDED}fn g() {{\n{far}}}\n"),
+    );
+    let mut old = candidate("src/a.rs", 20, "an old defect");
+    old["side"] = json!("base");
+    let model = proposing(json!([old]));
+    let request = request(&[("src/a.rs", "modified", Some(&base), Some(&head))]);
+    let result = review(&model, request).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(claims(&result).len(), 0, "{result}");
+    assert_eq!(model.texts(Step::Verify).len(), 0);
+}
+
+#[tokio::test]
+async fn a_snapshot_that_cannot_be_read_stops_the_review_and_an_unknown_one_does_not() {
+    for (error, status, said) in [
+        (
+            PortError::Failed("store: closed".into()),
+            "not_completed",
+            "could not be read",
+        ),
+        (PortError::NotFound, "completed", "not registered"),
+    ] {
+        let mut request = one_file();
+        request["change"]["snapshot"] = json!({"digest": "sha256:1"});
+        let result = with_snapshot(&Arc::default(), Snapshots(Err(error)), request).await;
+        assert_eq!(result["status"], status, "{result}");
+        assert!(result.to_string().contains(said), "{result}");
+    }
+}

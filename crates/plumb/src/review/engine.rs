@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::domain::finding::{Candidate, Finding, Severity, identity, introduced, rank};
+use super::domain::finding::{Candidate, Finding, Severity, Side, identity, introduced, rank};
 use super::domain::triage::{self, Band, ChangedText};
 use super::model_client::ModelClient;
 use super::prompts;
@@ -16,8 +16,10 @@ use super::reading::{readable_context, readable_request};
 use crate::archive::ArchivePort;
 use crate::contract::{ContextItem, ReviewRequest};
 use crate::gateway::{ModelError, ModelPort, Step};
+use crate::port::PortError;
 use crate::project::{ProjectRef, RecordDigest};
 use crate::rules::EffectiveRules;
+use crate::shared::change_text::ChangeTexts;
 use crate::shared::diff::{DiffMap, added_text};
 use crate::shared::rng::Rng;
 use crate::shared::text::{digest, readable_file, sanitize, urls};
@@ -80,6 +82,52 @@ struct Progress {
     stop: Option<ModelError>,
     explored: Option<Value>,
     audit: Option<AreaAudit>,
+    /// Changed files nobody had the text of.
+    unread: usize,
+}
+
+/// A request as the engine reads it: its texts as a model may see them, and what it or its
+/// snapshot has of each changed file.
+pub struct Reading {
+    request: ReviewRequest,
+    snapshot: Option<BTreeMap<String, String>>,
+    texts: ChangeTexts,
+    missing: Vec<String>,
+}
+
+impl Reading {
+    /// Which side of the change a candidate is about, and the file there. A candidate that names
+    /// no side means the code after the change, or before it where the change deletes the file.
+    fn locate(&self, candidate: &Candidate) -> (Side, Option<&String>) {
+        let path = &candidate.path;
+        let deleted = !self.texts.head.contains_key(path) && self.texts.base.contains_key(path);
+        if deleted || candidate.side() == Side::Base {
+            (Side::Base, self.texts.base.get(path))
+        } else {
+            (Side::Head, self.texts.head.get(path))
+        }
+    }
+
+    /// The code a verifier reads for a candidate. What a change removes is judged against what
+    /// it leaves.
+    pub fn code(&self, candidate: &Candidate) -> Option<String> {
+        let path = &candidate.path;
+        Some(match self.locate(candidate) {
+            (Side::Head, content) => code_of(path, content?),
+            (Side::Base, content) => format!(
+                "Code of {path} before the change:\n{}\n\nCode of {path} after the change:\n{}\n",
+                content?,
+                self.texts
+                    .head
+                    .get(path)
+                    .map_or("(the change deletes the file)", String::as_str)
+            ),
+        })
+    }
+}
+
+fn code_of(path: &str, content: &str) -> String {
+    format!("Code of {path}:\n{content}\n")
 }
 
 /// What an audit found, and why it cannot claim to have checked everything, if it cannot.
@@ -186,12 +234,17 @@ impl Engine {
         threshold: f64,
     ) -> Result<Verdict, ModelError> {
         let mut text = format!(
-            "Candidate: {}\nFailure scenario: {}\nLocation: {} lines {}-{}\n\nApproved context:\n{approved}\n",
+            "Candidate: {}\nFailure scenario: {}\nLocation: {} lines {}-{}{}\n\nApproved context:\n{approved}\n",
             candidate.claim,
             candidate.failure_scenario.clone().unwrap_or_default(),
             candidate.path,
             candidate.start_line,
-            candidate.end_line
+            candidate.end_line,
+            if candidate.side() == Side::Base {
+                ", before the change"
+            } else {
+                ""
+            }
         );
         if let Some(argument) = argument {
             text.push_str(&format!(
@@ -199,7 +252,8 @@ impl Engine {
                 sanitize(argument)
             ));
         }
-        text.push_str(&format!("\nCode of {}:\n{code}\n", candidate.path));
+        text.push('\n');
+        text.push_str(code);
         let (system, schema) = prompts::verify(false);
         let first = verdict_of(&client.ask(Step::Verify, &system, &text, schema).await?);
         if first.confirmed && first.confidence < threshold {
@@ -221,57 +275,79 @@ impl Engine {
             p.clone(),
             inputs.replay,
         );
-        let request = readable_request(&inputs.request);
         let mut progress = Progress::default();
-        if let Err(error) = self.run(&inputs, &request, &client, &mut progress).await {
-            progress.stop = Some(error);
+        match self.read(&inputs.project, &inputs.request).await {
+            Ok(reading) => {
+                progress.missing = reading.missing.clone();
+                progress.unread = reading.texts.unread.len();
+                if let Err(error) = self.run(&inputs, &reading, &client, &mut progress).await {
+                    progress.stop = Some(error);
+                }
+            }
+            Err(error) => {
+                progress.unread = inputs.request.change.files.len();
+                progress.failure = Some(format!(
+                    "the snapshot the request names could not be read: {error}"
+                ));
+            }
         }
-        self.finish(&inputs, &request, &client, progress)
+        self.finish(&inputs, &client, progress)
+    }
+
+    /// Everything a request gives the engine to read. A snapshot that is not registered is
+    /// noted; one that cannot be read is an error, not a smaller review.
+    pub async fn read(
+        &self,
+        project: &ProjectRef,
+        request: &ReviewRequest,
+    ) -> Result<Reading, PortError> {
+        let mut missing = Vec::new();
+        let mut snapshot = None;
+        if let Some(named) = &request.change.snapshot {
+            match self.archive.snapshot_files(project, &named.digest).await {
+                Ok(files) => {
+                    let readable = files.into_iter().map(|(path, text)| {
+                        let text = readable_file(&path, &text);
+                        (path, text)
+                    });
+                    snapshot = Some(readable.collect::<BTreeMap<_, _>>());
+                }
+                Err(PortError::NotFound) => missing.push(format!(
+                    "the snapshot {} is not registered, so plumb reviewed the request alone",
+                    named.digest
+                )),
+                Err(error) => return Err(error),
+            }
+        }
+        let request = readable_request(request);
+        let texts = ChangeTexts::of(&request, snapshot.as_ref());
+        missing.extend(texts.unread.iter().map(|path| {
+            format!("neither the request nor a snapshot has the text of {path}, so plumb saw at most its diff")
+        }));
+        Ok(Reading {
+            request,
+            snapshot,
+            texts,
+            missing,
+        })
     }
 
     async fn run(
         &self,
         inputs: &ReviewInputs,
-        request: &ReviewRequest,
+        reading: &Reading,
         client: &ModelClient,
         progress: &mut Progress,
     ) -> Result<(), ModelError> {
         let p = &inputs.effective.parameters;
-        let snapshot = match &request.change.snapshot {
-            Some(s) => {
-                match self
-                    .archive
-                    .snapshot_files(&inputs.project, &s.digest)
-                    .await
-                {
-                    Ok(files) => Some(
-                        files
-                            .into_iter()
-                            .map(|(path, text)| {
-                                let text = readable_file(&path, &text);
-                                (path, text)
-                            })
-                            .collect::<BTreeMap<_, _>>(),
-                    ),
-                    Err(_) => {
-                        progress.missing.push(format!("the snapshot {} is not registered, so plumb reviewed the request alone", s.digest));
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
-        let heads: BTreeMap<String, String> = request
-            .change
-            .files
-            .iter()
-            .filter_map(|f| f.head.clone().map(|h| (f.path.clone(), h)))
-            .collect();
-
+        let Reading {
+            request,
+            snapshot,
+            texts,
+            ..
+        } = reading;
         // Triage.
-        progress.depth = self
-            .triage(client, request, snapshot.is_some(), inputs.replay, p)
-            .await?;
+        progress.depth = self.triage(client, reading, inputs.replay, p).await?;
         if progress.depth.extended && snapshot.is_none() {
             let note = "an extended review needs a snapshot: without one, plumb reviewed the diff and the changed files alone";
             progress.missing.push(note.into());
@@ -290,7 +366,7 @@ impl Engine {
             .map(|f| f.path.clone())
             .collect();
         let symbols = changed_symbols(&request.change.diff);
-        let call_sites = match (&snapshot, progress.depth.extended) {
+        let call_sites = match (snapshot, progress.depth.extended) {
             (Some(snapshot), true) => callers(&symbols, snapshot, &changed),
             _ => BTreeMap::new(),
         };
@@ -299,7 +375,7 @@ impl Engine {
                 client,
                 request,
                 &inputs.effective,
-                &heads,
+                &texts.head,
                 &call_sites,
                 progress.depth.extended,
                 &progress.expectations,
@@ -321,20 +397,30 @@ impl Engine {
             progress.dropped_unverified += proposed.unreadable;
             progress.failure = Some(proposed.unreadable_reason());
         }
-        for candidate in proposed.candidates {
-            let Some(content) = heads.get(&candidate.path) else {
+        for mut candidate in proposed.candidates {
+            if !changed.contains(&candidate.path) || !admissible(&candidate, &inputs.effective) {
+                continue;
+            }
+            let (side, content) = reading.locate(&candidate);
+            let (Some(content), Some(code)) = (content, reading.code(&candidate)) else {
+                progress.dropped_unverified += 1;
+                progress.failure.get_or_insert_with(|| {
+                    format!(
+                        "a possible defect in {} could not be checked: neither the request nor a snapshot has that side of the file",
+                        candidate.path
+                    )
+                });
                 continue;
             };
-            if !admissible(&candidate, &inputs.effective)
-                || !introduced(&candidate, content, &diff, &added)
-            {
+            candidate.side = Some(side.as_str().into());
+            if !introduced(&candidate, content, &diff, &added) {
                 continue;
             }
             match self
                 .verify(
                     client,
                     &candidate,
-                    content,
+                    &code,
                     &approved,
                     None,
                     p.review.second_verification_below,
@@ -364,7 +450,7 @@ impl Engine {
             && !progress.depth.extended
             && Rng::fresh().unit() < p.escalation.exploration_rate
         {
-            let explore = match &snapshot {
+            let explore = match snapshot {
                 Some(snapshot) => callers(&symbols, snapshot, &changed),
                 None => BTreeMap::new(),
             };
@@ -373,7 +459,7 @@ impl Engine {
                     client,
                     request,
                     &inputs.effective,
-                    &heads,
+                    &texts.head,
                     &explore,
                     true,
                     &progress.expectations,
@@ -388,7 +474,7 @@ impl Engine {
 
         // The area audit an escalation calls for.
         if progress.depth.audit == "started"
-            && let Some(snapshot) = &snapshot
+            && let Some(snapshot) = snapshot
         {
             progress.audit = Some(area(
                 &symbols,
@@ -403,19 +489,25 @@ impl Engine {
     async fn triage(
         &self,
         client: &ModelClient,
-        request: &ReviewRequest,
-        has_snapshot: bool,
+        reading: &Reading,
         replay: bool,
         p: &crate::rules::domain::parameters::Parameters,
     ) -> Result<Depth, ModelError> {
+        let Reading {
+            request,
+            snapshot,
+            texts,
+            ..
+        } = reading;
+        let has_snapshot = snapshot.is_some();
         let files: Vec<ChangedText<'_>> = request
             .change
             .files
             .iter()
             .map(|f| ChangedText {
                 path: &f.path,
-                base: f.base.as_deref(),
-                head: f.head.as_deref(),
+                base: texts.base.get(&f.path).map(String::as_str),
+                head: texts.head.get(&f.path).map(String::as_str),
             })
             .collect();
         let triggers = triage::triggers(&files);
@@ -616,7 +708,7 @@ impl Engine {
             request.change.revision,
             if extended { "extended" } else { "normal" }
         );
-        for path in heads.keys() {
+        for path in request.change.files.iter().map(|f| &f.path) {
             let rules = effective.for_file(path);
             text.push_str(&format!(
                 "- {path} (categories: {})\n",
@@ -708,7 +800,7 @@ impl Engine {
                 .verify(
                     client,
                     &candidate,
-                    content,
+                    &code_of(&candidate.path, content),
                     "",
                     None,
                     effective.parameters.review.second_verification_below,
@@ -738,11 +830,11 @@ impl Engine {
     fn finish(
         &self,
         inputs: &ReviewInputs,
-        request: &ReviewRequest,
         client: &ModelClient,
         progress: Progress,
     ) -> ReviewOutcome {
         let effective = &inputs.effective;
+        let request = &inputs.request;
         let mut produced = Vec::new();
         let mut kept: Vec<Finding> = Vec::new();
         let mut shadow = Vec::new();
@@ -792,7 +884,7 @@ impl Engine {
         kept.truncate(limit);
         let diff = DiffMap::parse(&inputs.request.change.diff);
         let (placed, unplaced): (Vec<&Finding>, Vec<&Finding>) = kept.iter().partition(|f| {
-            diff.head.covers(
+            diff.side(f.candidate.side()).covers(
                 &f.candidate.path,
                 f.candidate.start_line,
                 f.candidate.end_line,
@@ -828,7 +920,7 @@ impl Engine {
             "findings": placed.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
             "unplaced": unplaced.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
             "counts": {
-                "filesReviewed": request.change.files.len(),
+                "filesReviewed": request.change.files.len() - progress.unread,
                 "withheldByRules": withheld,
                 "overLimit": over,
                 "droppedUnverified": progress.dropped_unverified,

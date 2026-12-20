@@ -21,7 +21,6 @@ use crate::port::PortError;
 use crate::project::{ChangeId, FindingId, ProjectRef, RecordDigest};
 use crate::rules::RulesPort;
 use crate::shared::store::{Store, failed};
-use crate::shared::text::readable_file;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS review.reviews (
@@ -717,17 +716,22 @@ impl ReviewPort for Review {
             serde_json::from_slice(&bytes).map_err(|e| PortError::Failed(e.to_string()))?;
         let f = &returned.finding;
         let candidate: Candidate = serde_json::from_value(json!({
-            "path": f["location"]["path"], "startLine": f["location"]["startLine"], "endLine": f["location"]["endLine"],
+            "path": f["location"]["path"], "side": f["location"]["side"], "startLine": f["location"]["startLine"], "endLine": f["location"]["endLine"],
             "category": f["category"], "severity": f["severity"], "claim": f["claim"], "failureScenario": f["failureScenario"],
         }))
         .map_err(|e| PortError::Failed(e.to_string()))?;
-        let code = request
-            .change
-            .files
-            .iter()
-            .find(|file| file.path == candidate.path)
-            .and_then(|file| file.head.clone())
-            .unwrap_or_default();
+        let code = self
+            .inner
+            .engine
+            .read(project, &request)
+            .await?
+            .code(&candidate)
+            .ok_or_else(|| {
+                PortError::Failed(format!(
+                    "nothing has the text of {} to verify the finding on",
+                    candidate.path
+                ))
+            })?;
         let effective = self.inner.rules.effective(project, None, None).await?;
         let client = ModelClient::new(
             self.inner.model.clone(),
@@ -741,7 +745,7 @@ impl ReviewPort for Review {
             .verify(
                 &client,
                 &candidate,
-                &readable_file(&candidate.path, &code),
+                &code,
                 "",
                 Some(argument),
                 effective.parameters.review.second_verification_below,

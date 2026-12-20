@@ -53,7 +53,7 @@ fn candidate_schema() -> Value {
         "type": "object",
         "required": ["path", "startLine", "endLine", "category", "severity", "claim", "failureScenario"],
         "properties": {
-            "path": text, "startLine": line, "endLine": line, "category": text,
+            "path": text, "side": {"type": "string", "enum": ["head", "base"]}, "startLine": line, "endLine": line, "category": text,
             "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "claim": text, "failureScenario": text, "consequence": text,
@@ -65,7 +65,9 @@ pub fn propose(audit: bool) -> (String, Value) {
     let what = if audit {
         "Audit these files for defects that exist in them now."
     } else {
-        "Review this change for defects it introduces or makes newly reachable. Ignore defects in code the change neither alters nor newly reaches."
+        "Review this change for defects it introduces or makes newly reachable. Ignore defects in code the change neither alters nor newly reaches. \
+         Number lines as in the file after the change, side head. For a defect in what the change removes, such as a lost check or a deleted file, \
+         give side base and the lines before the change."
     };
     (
         format!(

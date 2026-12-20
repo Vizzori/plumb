@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::shared::diff::DiffMap;
+pub use crate::shared::diff::Side;
 use crate::shared::text::{digest, lines, normalize_code, words};
 
 /// A finding's severity, highest first.
@@ -79,6 +80,13 @@ impl Candidate {
             && !self.claim.trim().is_empty()
     }
 
+    pub fn side(&self) -> Side {
+        match self.side.as_deref() {
+            Some("base") => Side::Base,
+            _ => Side::Head,
+        }
+    }
+
     pub fn severity(&self) -> Severity {
         Severity::parse(&self.severity).unwrap_or(Severity::Medium)
     }
@@ -95,14 +103,18 @@ pub struct Finding {
 }
 
 /// A finding's identity: its file, the normalized code it concerns, its category and its claim,
-/// so it survives line shifts and layout changes (ARCH-FINDING-IDENTITY).
+/// so it survives line shifts and layout changes (ARCH-FINDING-IDENTITY). The code a change
+/// removes and the code it leaves are not the same place, even where they read alike.
 pub fn identity(candidate: &Candidate, content: &str) -> String {
     let code = normalize_code(&lines(content, candidate.start_line, candidate.end_line));
     let claim = words(&candidate.claim).join(" ");
-    let key = format!(
+    let mut key = format!(
         "{}\n{}\n{}\n{}",
         candidate.path, candidate.category, claim, code
     );
+    if candidate.side() == Side::Base {
+        key.push_str("\nbase");
+    }
     format!("f-{}", &digest(key.as_bytes())[7..23])
 }
 
@@ -115,7 +127,7 @@ impl Finding {
             "category": c.category,
             "severity": self.severity.as_str(),
             "confidence": self.confidence,
-            "location": {"path": c.path, "side": c.side.clone().unwrap_or_else(|| "head".into()), "startLine": c.start_line, "endLine": c.end_line},
+            "location": {"path": c.path, "side": c.side().as_str(), "startLine": c.start_line, "endLine": c.end_line},
             "claim": c.claim,
             "failureScenario": c.failure_scenario.clone().unwrap_or_default(),
             "evidence": self.evidence,
@@ -176,22 +188,22 @@ pub fn enclosing_function(content: &str, line: u32) -> Option<(String, u32, u32)
 
 /// Whether a candidate concerns a defect the change introduces or makes newly reachable
 /// (REVIEW-INTRODUCED-ONLY): its lines are in a hunk, or its enclosing function is edited or
-/// newly called by the change, or the file shows no function to tell.
+/// newly called by the change, or the file shows no function to tell. Before the change, only
+/// what it removes counts: lines in a hunk, or in a function that loses some.
 pub fn introduced(candidate: &Candidate, content: &str, diff: &DiffMap, added_text: &str) -> bool {
-    if diff
-        .head
-        .covers(&candidate.path, candidate.start_line, candidate.end_line)
-    {
+    let side = candidate.side();
+    let lines = diff.side(side);
+    if lines.covers(&candidate.path, candidate.start_line, candidate.end_line) {
         return true;
     }
     let Some((name, from, to)) = enclosing_function(content, candidate.start_line) else {
-        return true;
+        return side == Side::Head;
     };
-    diff.head
+    lines
         .changed_lines(&candidate.path)
         .iter()
         .any(|l| (from..=to).contains(l))
-        || added_text.contains(&format!("{name}("))
+        || (side == Side::Head && added_text.contains(&format!("{name}(")))
 }
 
 #[cfg(test)]
