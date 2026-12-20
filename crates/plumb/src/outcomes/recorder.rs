@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use super::domain::{derive, rejects, touched};
+use super::domain::history::{FileTexts, History, Place, Revision, Text};
+use super::domain::{derive, rejects};
 use super::{
     ChangeOutcomes, Dismissal, MissedDefect, OutcomeEvidence, OutcomeKind, OutcomeRecord,
     OutcomesPort,
@@ -22,9 +23,12 @@ use crate::port::PortError;
 use crate::project::{FindingId, JobId, ProjectRef, RecordDigest};
 use crate::review::{ReturnedFinding, ReviewPort};
 use crate::rules::RulesPort;
+use crate::shared::change_text::ChangeTexts;
+use crate::shared::diff::Side;
 use crate::shared::step_call::{self, StepCall};
 use crate::shared::store::{Store, failed};
 use crate::shared::text::sanitize;
+use crate::shared::window::days;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS outcomes.events (
@@ -599,13 +603,46 @@ impl Outcomes {
             .map(|class| (class, row.get(1))))
     }
 
-    async fn request(
+    /// A reviewed revision's files, as its archived request and its snapshot have them.
+    async fn revision(
         &self,
         project: &ProjectRef,
         digest: &RecordDigest,
-    ) -> Result<ReviewRequest, PortError> {
+    ) -> Result<Revision, PortError> {
         let bytes = self.inner.archive.read(project, digest).await?;
-        serde_json::from_slice(&bytes).map_err(|e| PortError::Failed(e.to_string()))
+        let request: ReviewRequest =
+            serde_json::from_slice(&bytes).map_err(|e| PortError::Failed(e.to_string()))?;
+        let mut texts = ChangeTexts::of(&request, None);
+        if let (false, Some(named)) = (texts.unread.is_empty(), &request.change.snapshot) {
+            match self
+                .inner
+                .archive
+                .snapshot_files(project, &named.digest)
+                .await
+            {
+                Ok(files) => texts = ChangeTexts::of(&request, Some(&files)),
+                Err(PortError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let files = request.change.files.into_iter().map(|file| {
+            let text = |found: Option<String>, absent: bool| match found {
+                Some(text) => Text::Known(text),
+                None if absent => Text::Absent,
+                None => Text::Unknown,
+            };
+            FileTexts {
+                base: text(texts.base.remove(&file.path), file.status == "added"),
+                head: text(texts.head.remove(&file.path), file.status == "deleted"),
+                path: file.path,
+                previous_path: file.previous_path,
+            }
+        });
+        Ok(Revision {
+            files: files.collect(),
+            name: request.change.revision,
+            base: request.change.base_revision,
+        })
     }
 
     /// Derive the outcome of every finding returned for a closed change. While its last review
@@ -639,54 +676,33 @@ impl Outcomes {
             .await
             .map_err(failed)?;
         drop(client);
-        let mut contents: BTreeMap<String, ReviewRequest> = BTreeMap::new();
+        let mut history = History::default();
         for r in &revisions {
-            contents.insert(r.revision.clone(), self.request(project, &r.request).await?);
+            history.0.push(self.revision(project, &r.request).await?);
         }
-        let head = |revision: &str, path: &str| -> Option<Option<String>> {
-            contents.get(revision).and_then(|req| {
-                req.change
-                    .files
-                    .iter()
-                    .find(|f| f.path == path)
-                    .map(|f| f.head.clone())
-            })
-        };
         let (_, findings) = self.inner.review.change(project, change).await?;
         for finding in findings {
             let id = finding.finding["id"].as_str().unwrap_or("").to_string();
-            let path = finding.finding["location"]["path"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            let start = finding.finding["location"]["startLine"]
-                .as_u64()
-                .unwrap_or(0) as u32;
-            let end = finding.finding["location"]["endLine"].as_u64().unwrap_or(0) as u32;
-            let original = head(&finding.revision, &path).flatten().unwrap_or_default();
-            let later = revisions
-                .iter()
-                .skip_while(|r| r.revision != finding.revision)
-                .skip(1);
-            let mut touched_in = None;
-            for r in later {
-                if let Some(content) = head(&r.revision, &path)
-                    && touched(&original, start, end, content.as_deref())
-                {
-                    touched_in = Some(r.revision.clone());
-                    break;
-                }
-                if r.revision == final_review.revision {
-                    break;
-                }
-            }
+            let location = &finding.finding["location"];
+            let line = |name: &str| location[name].as_u64().unwrap_or(0) as u32;
+            let place = Place {
+                path: location["path"].as_str().unwrap_or("").to_string(),
+                side: if location["side"] == "base" {
+                    Side::Base
+                } else {
+                    Side::Head
+                },
+                start: line("startLine"),
+                end: line("endLine"),
+            };
+            let touched_in = history.touched(&finding.revision, &place, &final_review.revision);
             let gone = final_review.completed && !final_review.produced.contains(&id);
             let current = self.status(project, &id).await?;
             let dismissed = current.as_ref().is_some_and(|(s, _)| s == "dismissed");
             let outcome = derive(touched_in.is_some(), !gone, dismissed);
             let mut evidence = Vec::new();
             if let Some(r) = &touched_in {
-                evidence.push(OutcomeEvidence::Revision(r.clone()));
+                evidence.push(OutcomeEvidence::Revision(r.to_string()));
             }
             let status = match outcome {
                 OutcomeKind::ConfirmedAddressed => {
@@ -714,17 +730,15 @@ impl Outcomes {
         for c in comments {
             let (rev, path): (Option<String>, String) = (c.get(1), c.get(2));
             let rev = rev.unwrap_or_else(|| revisions[0].revision.clone());
-            let original = head(&rev, &path).flatten().unwrap_or_default();
-            let after = head(&final_review.revision, &path);
-            let addressed = rev != final_review.revision
-                && after.is_some_and(|a| {
-                    touched(
-                        &original,
-                        c.get::<_, i32>(3) as u32,
-                        c.get::<_, i32>(4) as u32,
-                        a.as_deref(),
-                    )
-                });
+            let place = Place {
+                path,
+                side: Side::Head,
+                start: c.get::<_, i32>(3) as u32,
+                end: c.get::<_, i32>(4) as u32,
+            };
+            let addressed = history
+                .touched(&rev, &place, &final_review.revision)
+                .is_some();
             client
                 .execute(
                     "UPDATE outcomes.human SET addressed = $2 WHERE ctid::text = $1",
@@ -813,7 +827,7 @@ impl OutcomesPort for Outcomes {
     }
 
     async fn report(&self, project: &ProjectRef, window_days: i64) -> Result<Value, PortError> {
-        let since = Utc::now() - Duration::days(window_days);
+        let since = Utc::now() - days(window_days);
         let returned = self.inner.review.returned(project, since).await?;
         let outcomes = self.outcomes(project).await?;
         let mut by_category: BTreeMap<String, [i64; 5]> = BTreeMap::new();
@@ -861,9 +875,9 @@ impl OutcomesPort for Outcomes {
     async fn dismissals(
         &self,
         project: &ProjectRef,
-        days: i64,
+        window: i64,
     ) -> Result<Vec<Dismissal>, PortError> {
-        let since = Utc::now() - Duration::days(days);
+        let since = Utc::now() - days(window);
         let client = self.inner.store.client().await?;
         let rows = client
             .query(

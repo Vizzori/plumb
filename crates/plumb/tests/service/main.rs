@@ -9,4 +9,5 @@ mod change;
 mod harness;
 
 mod answers;
+mod outcomes;
 mod restarts;

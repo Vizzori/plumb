@@ -7,4 +7,6 @@ pub mod rng;
 pub mod secret;
 pub mod step_call;
 pub mod store;
+pub mod syntax;
 pub mod text;
+pub mod window;

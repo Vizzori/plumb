@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,6 +16,7 @@ use crate::port::PortError;
 use crate::project::{ProjectRef, RuleId};
 use crate::shared::store::{Store, failed};
 use crate::shared::text::digest;
+use crate::shared::window::days;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS rules.packs (
@@ -632,8 +633,8 @@ impl RulesPort for Registry {
             .parameters
             .learning
             .revisit_after_days;
-        let revisit = (switch.status == Some(RuleStatus::Active))
-            .then(|| Utc::now() + Duration::days(revisit_days));
+        let revisit =
+            (switch.status == Some(RuleStatus::Active)).then(|| Utc::now() + days(revisit_days));
         let client = self.store.client().await?;
         let updated = client
             .execute(

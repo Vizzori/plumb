@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::shared::diff::DiffMap;
 pub use crate::shared::diff::Side;
+use crate::shared::syntax::enclosing_function;
 use crate::shared::text::{digest, lines, normalize_code, words};
 
 /// A finding's severity, highest first.
@@ -152,41 +153,6 @@ pub fn rank(findings: &mut [Finding]) {
     });
 }
 
-/// The function that encloses a line, by name and line range, if the file's syntax shows one.
-pub fn enclosing_function(content: &str, line: u32) -> Option<(String, u32, u32)> {
-    let all: Vec<&str> = content.lines().collect();
-    let name_at = |text: &str| -> Option<String> {
-        for keyword in ["fn ", "function ", "def "] {
-            if let Some(i) = text.find(keyword) {
-                let before = &text[..i];
-                if before
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
-                {
-                    continue;
-                }
-                let name: String = text[i + keyword.len()..]
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() {
-                    return Some(name);
-                }
-            }
-        }
-        None
-    };
-    let start = (1..=line.min(all.len() as u32))
-        .rev()
-        .find_map(|n| name_at(all[(n - 1) as usize]).map(|name| (name, n)))?;
-    let end = (start.1 + 1..=all.len() as u32)
-        .find(|n| name_at(all[(*n - 1) as usize]).is_some())
-        .map(|n| n - 1)
-        .unwrap_or(all.len() as u32);
-    Some((start.0, start.1, end))
-}
-
 /// Whether a candidate concerns a defect the change introduces or makes newly reachable
 /// (REVIEW-INTRODUCED-ONLY): its lines are in a hunk, or its enclosing function is edited or
 /// newly called by the change, or the file shows no function to tell. Before the change, only
@@ -240,14 +206,6 @@ mod tests {
         assert!(c.states_failure());
         c.failure_scenario = Some(String::new());
         assert!(!c.states_failure());
-    }
-
-    #[test]
-    fn finds_the_enclosing_function() {
-        let text = "fn a() {\n  1\n}\nfn b() {\n  2\n}\n";
-        assert_eq!(enclosing_function(text, 5), Some(("b".into(), 4, 6)));
-        assert_eq!(enclosing_function(text, 2), Some(("a".into(), 1, 3)));
-        assert_eq!(enclosing_function("x\ny\n", 2), None);
     }
 
     #[test]

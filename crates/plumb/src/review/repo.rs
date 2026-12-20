@@ -21,6 +21,7 @@ use crate::port::PortError;
 use crate::project::{ChangeId, FindingId, ProjectRef, RecordDigest};
 use crate::rules::RulesPort;
 use crate::shared::store::{Store, failed};
+use crate::shared::window::days;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS review.reviews (
@@ -532,7 +533,7 @@ async fn escalate(
     window_minutes: i64,
 ) -> Result<Option<String>, PortError> {
     hold(tx, project, &format!("area/{}", area.key)).await?;
-    let window = window_minutes as f64;
+    let window = days(i64::MAX).num_minutes().min(window_minutes) as f64;
     let recent = tx
         .query_opt(
             "SELECT id FROM review.audits WHERE organization = $1 AND project = $2 AND area_key = $3
