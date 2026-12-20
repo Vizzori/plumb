@@ -21,6 +21,7 @@ use crate::port::PortError;
 use crate::project::{ChangeId, FindingId, ProjectRef, RecordDigest};
 use crate::rules::RulesPort;
 use crate::shared::store::{Store, failed};
+use crate::shared::text::readable_file;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS review.reviews (
@@ -739,7 +740,7 @@ impl ReviewPort for Review {
             .verify(
                 &client,
                 &candidate,
-                &crate::shared::text::sanitize(&code),
+                &readable_file(&candidate.path, &code),
                 "",
                 Some(argument),
                 effective.parameters.review.second_verification_below,

@@ -5,6 +5,7 @@ pub mod domain;
 mod engine;
 mod model_client;
 mod prompts;
+mod reading;
 mod repo;
 
 use async_trait::async_trait;

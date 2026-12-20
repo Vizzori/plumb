@@ -12,6 +12,7 @@ use super::domain::finding::{Candidate, Finding, Severity, identity, introduced,
 use super::domain::triage::{self, Band, ChangedText};
 use super::model_client::ModelClient;
 use super::prompts;
+use super::reading::{readable_context, readable_request};
 use crate::archive::ArchivePort;
 use crate::contract::{ContextItem, ReviewRequest};
 use crate::gateway::{ModelError, ModelPort, Step};
@@ -19,7 +20,7 @@ use crate::project::{ProjectRef, RecordDigest};
 use crate::rules::EffectiveRules;
 use crate::shared::diff::{DiffMap, added_text};
 use crate::shared::rng::Rng;
-use crate::shared::text::{digest, sanitize, urls};
+use crate::shared::text::{digest, readable_file, sanitize, urls};
 
 pub struct Engine {
     pub archive: Arc<dyn ArchivePort>,
@@ -114,20 +115,6 @@ pub fn reason(error: &ModelError) -> String {
         }
         other => format!("a model request failed: {other}"),
     }
-}
-
-fn sanitized(request: &ReviewRequest) -> ReviewRequest {
-    let mut r = request.clone();
-    r.change.diff = sanitize(&r.change.diff);
-    for f in &mut r.change.files {
-        f.base = f.base.as_deref().map(sanitize);
-        f.head = f.head.as_deref().map(sanitize);
-    }
-    for item in &mut r.context {
-        item.body = sanitize(&item.body);
-        item.title = item.title.as_deref().map(sanitize);
-    }
-    r
 }
 
 /// Names defined on lines the change adds.
@@ -225,7 +212,7 @@ impl Engine {
             p.clone(),
             inputs.replay,
         );
-        let request = sanitized(&inputs.request);
+        let request = readable_request(&inputs.request);
         let mut progress = Progress::default();
         if let Err(error) = self.run(&inputs, &request, &client, &mut progress).await {
             progress.stop = Some(error);
@@ -251,7 +238,10 @@ impl Engine {
                     Ok(files) => Some(
                         files
                             .into_iter()
-                            .map(|(k, v)| (k, sanitize(&v)))
+                            .map(|(path, text)| {
+                                let text = readable_file(&path, &text);
+                                (path, text)
+                            })
                             .collect::<BTreeMap<_, _>>(),
                     ),
                     Err(_) => {
@@ -308,7 +298,7 @@ impl Engine {
             .await?;
 
         // Verification.
-        let diff = DiffMap::parse(&request.change.diff);
+        let diff = DiffMap::parse(&inputs.request.change.diff);
         let added = added_text(&request.change.diff);
         let approved: String = prompts::render_context(
             &request
@@ -667,7 +657,7 @@ impl Engine {
     ) -> Result<Vec<Finding>, ModelError> {
         let files: BTreeMap<String, String> = files
             .iter()
-            .map(|(k, v)| (k.clone(), sanitize(v)))
+            .map(|(path, text)| (path.clone(), readable_file(path, text)))
             .collect();
         let mut text = String::from("Rules by file:\n");
         for path in files.keys() {
@@ -680,7 +670,7 @@ impl Engine {
         if !context.is_empty() {
             text.push_str(&format!(
                 "\nContext items:\n{}",
-                prompts::render_context(context)
+                prompts::render_context(&readable_context(context))
             ));
         }
         text.push_str(&format!("\nFiles:\n{}", prompts::render_files(&files)));
@@ -773,7 +763,7 @@ impl Engine {
         let limit = effective.parameters.review.max_inline_findings;
         let over = kept.len().saturating_sub(limit);
         kept.truncate(limit);
-        let diff = DiffMap::parse(&request.change.diff);
+        let diff = DiffMap::parse(&inputs.request.change.diff);
         let (placed, unplaced): (Vec<&Finding>, Vec<&Finding>) = kept.iter().partition(|f| {
             diff.head.covers(
                 &f.candidate.path,
@@ -925,3 +915,6 @@ impl Severity {
         self <= other
     }
 }
+
+#[cfg(test)]
+mod tests;
