@@ -35,8 +35,10 @@ impl BlobStore {
             secret_key: secret::resolve(&config.secret_access_key_ref)?
                 .trim()
                 .to_string(),
+            // A request is signed for this endpoint and no other.
             http: reqwest::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?,
         };

@@ -69,6 +69,17 @@ fn pause(attempt: u32, status: Option<u16>, retry_after: Option<u64>) -> Duratio
     own.max(asked)
 }
 
+/// Code under review and a team's identity leave plumb only over TLS.
+fn encrypted(edge: &str) -> Result<(), String> {
+    if edge.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(format!(
+            "sluice.edge must be an https:// address, not {edge}"
+        ))
+    }
+}
+
 /// A connection profile resolved at start: its format and an HTTPS client that presents the
 /// edge's client certificate. Deliberately not `Debug`: it holds the certificate.
 struct Route {
@@ -107,6 +118,7 @@ impl ModelAccess {
     pub async fn open(config: &DeploymentConfig) -> Result<Self, String> {
         let store = Store::open(&config.stores.gateway, "gateway").await?;
         store.migrate(SCHEMA).await?;
+        encrypted(&config.sluice.edge)?;
         let ca = secret::resolve(&config.sluice.ca_certificate_ref)?;
         let mut routes = BTreeMap::new();
         for (name, profile) in &config.sluice.profiles {
@@ -128,6 +140,8 @@ impl ModelAccess {
                         .add_root_certificate(root)
                         .identity(identity)
                         .no_proxy()
+                        .https_only(true)
+                        .redirect(reqwest::redirect::Policy::none())
                         .timeout(PATIENCE)
                         .build()
                         .map_err(|e| format!("connection profile {name}: {e}"))?,
@@ -574,6 +588,13 @@ impl ModelPort for ModelAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edge_without_tls_is_refused() {
+        assert!(encrypted("https://edge:8443").is_ok());
+        assert!(encrypted("http://edge:8080").is_err());
+        assert!(encrypted("edge:8443").is_err());
+    }
 
     #[test]
     fn a_retry_waits_longer_each_time_and_never_less_than_asked() {

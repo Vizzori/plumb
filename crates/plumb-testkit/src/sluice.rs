@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt, stream};
@@ -243,7 +243,11 @@ impl FakeSluice {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
         let script = Arc::new(Mutex::new(Script::default()));
-        let app = Router::new().fallback(handle).with_state(script.clone());
+        // As large a request as plumb sends: how much that is, is for plumb to limit.
+        let app = Router::new()
+            .fallback(handle)
+            .layer(DefaultBodyLimit::disable())
+            .with_state(script.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| e.to_string())?;

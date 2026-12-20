@@ -100,7 +100,11 @@ impl Daemon {
             outcomes: outcomes.clone(),
             rules: rules.clone(),
         };
-        let router = intake::http::router(Keys::new(config.keys.clone()), dispatcher);
+        let router = intake::http::router(
+            Keys::new(config.keys.clone()),
+            config.server.max_body_bytes,
+            dispatcher,
+        );
         Ok(Self {
             ports: Ports {
                 archive,

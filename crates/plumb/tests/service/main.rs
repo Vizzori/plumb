@@ -9,6 +9,7 @@ mod change;
 mod harness;
 
 mod answers;
+mod contract;
 mod learning;
 mod limits;
 mod outcomes;

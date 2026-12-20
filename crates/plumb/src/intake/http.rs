@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,7 @@ use crate::rules::RuleStatus;
 #[derive(Clone)]
 pub struct Intake {
     keys: Arc<Keys>,
+    max_body_bytes: usize,
     dispatcher: Dispatcher,
 }
 
@@ -96,6 +97,19 @@ fn wait_of(params: &HashMap<String, String>) -> Result<u64, Response> {
 }
 
 impl Intake {
+    /// The body of a call whose caller is known: nothing is read for anyone else.
+    async fn read(&self, body: Body) -> Result<Bytes, Response> {
+        to_bytes(body, self.max_body_bytes).await.map_err(|_| {
+            violation(Violation::contract(
+                "body",
+                format!(
+                    "the body did not arrive whole, or is larger than the {} bytes this deployment reads",
+                    self.max_body_bytes
+                ),
+            ))
+        })
+    }
+
     fn caller(
         &self,
         headers: &HeaderMap,
@@ -117,9 +131,10 @@ impl Intake {
 }
 
 /// Every operation of the contract, by its operationId.
-pub fn router(keys: Keys, dispatcher: Dispatcher) -> Router {
+pub fn router(keys: Keys, max_body_bytes: usize, dispatcher: Dispatcher) -> Router {
     let state = Intake {
         keys: Arc::new(keys),
+        max_body_bytes,
         dispatcher,
     };
     Router::new()
@@ -165,9 +180,10 @@ async fn upload_blob(
     State(s): State<Intake>,
     headers: HeaderMap,
     Path(digest): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
     let caller = s.caller(&headers, KeyRole::Integration, None)?;
+    let body = s.read(body).await?;
     if !is_digest(&digest) {
         return Err(violation(Violation::contract(
             "Digest",
@@ -192,9 +208,10 @@ async fn put_snapshot(
     State(s): State<Intake>,
     headers: HeaderMap,
     Path(digest): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
     let caller = s.caller(&headers, KeyRole::Integration, None)?;
+    let body = s.read(body).await?;
     if !is_digest(&digest) {
         return Err(violation(Violation::contract(
             "Digest",
@@ -236,9 +253,10 @@ async fn submit_review(
     State(s): State<Intake>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
     let caller = s.caller(&headers, KeyRole::Integration, Some(&project_id))?;
+    let body = s.read(body).await?;
     let value = parse_json(&body, "ReviewRequest")?;
     let request = contract::review_request(&value).map_err(violation)?;
     let project = caller.project();
@@ -328,9 +346,10 @@ async fn post_feedback(
     State(s): State<Intake>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
     let caller = s.caller(&headers, KeyRole::Integration, Some(&project_id))?;
+    let body = s.read(body).await?;
     let value = parse_json(&body, "FeedbackBatch")?;
     let batch = contract::feedback(&value).map_err(violation)?;
     let project = caller.project();
@@ -338,16 +357,18 @@ async fn post_feedback(
     s.dispatcher
         .accepted(&project, RecordKind::FeedbackEvent, &body, async |record| {
             for event in &batch.events {
-                if let Some(id) = &event.finding_id
-                    && review
-                        .finding(&project, &FindingId(id.clone()))
-                        .await
-                        .is_err()
-                {
-                    return Err(PortError::refused(
-                        "finding_unknown",
-                        format!("plumb never returned the finding {id} for this project"),
-                    ));
+                let Some(id) = &event.finding_id else {
+                    continue;
+                };
+                match review.finding(&project, &FindingId(id.clone())).await {
+                    Ok(_) => {}
+                    Err(PortError::NotFound) => {
+                        return Err(PortError::refused(
+                            "finding_unknown",
+                            format!("plumb never returned the finding {id} for this project"),
+                        ));
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             outcomes.record(&project, record, batch.events).await
@@ -361,9 +382,10 @@ async fn submit_audit(
     State(s): State<Intake>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
     let caller = s.caller(&headers, KeyRole::Integration, Some(&project_id))?;
+    let body = s.read(body).await?;
     let value = parse_json(&body, "AuditRequest")?;
     let request = contract::audit_request(&value).map_err(violation)?;
     let project = caller.project();
@@ -411,9 +433,10 @@ async fn put_rule_pack(
     State(s): State<Intake>,
     headers: HeaderMap,
     Path((pack, version)): Path<(String, String)>,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
     let caller = s.caller(&headers, KeyRole::Organization, None)?;
+    let body = s.read(body).await?;
     let value = parse_json(&body, "RulePack")?;
     if !value["rules"].is_array() {
         return Err(violation(Violation::contract(
@@ -444,9 +467,10 @@ async fn put_project_config(
     State(s): State<Intake>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
     let caller = s.caller(&headers, KeyRole::Maintainer, Some(&project_id))?;
+    let body = s.read(body).await?;
     let value = parse_json(&body, "ProjectConfig")?;
     if !value.is_object() {
         return Err(violation(Violation::contract(
@@ -498,9 +522,10 @@ async fn decide_rule(
     State(s): State<Intake>,
     headers: HeaderMap,
     Path((project_id, rule)): Path<(String, String)>,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
     let caller = s.caller(&headers, KeyRole::Maintainer, Some(&project_id))?;
+    let body = s.read(body).await?;
     let value = parse_json(&body, "RuleDecision")?;
     let accept = match value["decision"].as_str() {
         Some("accept") => true,

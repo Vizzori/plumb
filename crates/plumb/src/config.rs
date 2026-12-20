@@ -28,6 +28,14 @@ pub struct DeploymentConfig {
 pub struct ServerConfig {
     /// The address to bind, such as `127.0.0.1:0`.
     pub listen: String,
+    /// The largest request body plumb reads, in bytes.
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+}
+
+/// 32 MiB: a review request carries a diff and both sides of every changed file.
+fn default_max_body_bytes() -> usize {
+    32 << 20
 }
 
 /// Which caller a key belongs to.
