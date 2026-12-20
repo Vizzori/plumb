@@ -1,8 +1,7 @@
 # plumb's quality gate. Every job must pass before a change merges.
 #
-# While FEAT-1 is in its tests-first phase the daemon is a stub that answers "not implemented",
-# so the acceptance jobs are red by design: they show the tests fail for the right reason.
-# Nothing here is skipped, allowed to fail or weakened to make the gate green.
+# Nothing here is skipped, allowed to fail or weakened to make the gate green. A green gate says
+# the scenarios pass, not that FEAT-1 is complete: see "Known gaps" in the README.
 name: quality-gate
 
 on:
