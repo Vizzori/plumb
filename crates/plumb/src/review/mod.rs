@@ -59,7 +59,11 @@ pub struct ReviewedRevision {
     pub review_id: String,
     pub revision: String,
     pub request: RecordDigest,
+    /// Whether the review finished and checked everything. One that did not cannot show that a
+    /// finding is gone.
+    pub completed: bool,
     pub produced: Vec<String>,
+    /// When it stopped, completed or not; none while it runs.
     pub completed_at: Option<DateTime<Utc>>,
 }
 

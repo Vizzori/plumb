@@ -172,6 +172,29 @@ impl Plumb {
             .to_string()
     }
 
+    /// Submit an audit; its id.
+    pub async fn submit_audit(&self, request: Value) -> String {
+        let path = self.project("audits");
+        let answer = self
+            .call(
+                Method::POST,
+                &path,
+                &self.keys.integration,
+                Body::Json(request),
+            )
+            .await;
+        answer.expect(&[202])["id"]
+            .as_str()
+            .expect("id")
+            .to_string()
+    }
+
+    /// One text a context's own store answers, for what no operation shows.
+    pub async fn query(&self, owner: &str, sql: &str) -> String {
+        let client = self.stores.connect_as(owner).await.expect("store");
+        client.query_one(sql, &[]).await.expect("query").get(0)
+    }
+
     pub async fn upload_snapshot(&self, files: &BTreeMap<String, String>) -> String {
         for content in files.values() {
             let digest = plumb_testkit::digest(content.as_bytes());

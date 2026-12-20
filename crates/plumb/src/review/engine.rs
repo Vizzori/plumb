@@ -428,7 +428,7 @@ impl Engine {
                 .await
             {
                 Ok(v) if v.confirmed => progress.verified.push(Finding {
-                    id: identity(&candidate, content),
+                    id: identity(&request.change.id, &candidate, content),
                     severity: candidate.severity(),
                     confidence: candidate.confidence.unwrap_or(v.confidence),
                     evidence: v.evidence,
@@ -808,7 +808,7 @@ impl Engine {
                 .await
             {
                 Ok(v) if v.confirmed => audit.findings.push(Finding {
-                    id: identity(&candidate, content),
+                    id: identity("", &candidate, content),
                     severity: candidate.severity(),
                     confidence: candidate.confidence.unwrap_or(v.confidence),
                     evidence: v.evidence,

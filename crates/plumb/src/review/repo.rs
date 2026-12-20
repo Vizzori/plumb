@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::domain::finding::{Candidate, Finding};
-use super::engine::{Engine, ReviewInputs, reason};
+use super::engine::{AreaAudit, Engine, ReviewInputs, reason};
 use super::model_client::ModelClient;
 use super::{Accepted, LedgerFinding, ReplayJob, ReturnedFinding, ReviewPort, ReviewedRevision};
 use crate::archive::ArchivePort;
@@ -98,6 +98,33 @@ struct Inner {
     model: Arc<dyn ModelPort>,
 }
 
+/// What the Review engine runs on its own after a call returned.
+#[derive(Clone, Copy)]
+enum Job {
+    Review,
+    Audit,
+}
+
+impl Job {
+    /// Ends unfinished jobs: `$1` is the reason, `$2` one job's id or null for all of them.
+    fn abandon(self) -> &'static str {
+        match self {
+            Self::Review => {
+                "UPDATE review.reviews SET status = 'not_completed', completed_at = now(), result = jsonb_build_object(
+                    'reviewId', id, 'changeId', change_id, 'revision', revision, 'status', 'not_completed',
+                    'reason', $1::text, 'findings', '[]'::jsonb)
+                 WHERE status IN ('queued', 'running') AND ($2::text IS NULL OR id = $2)"
+            }
+            Self::Audit => {
+                "UPDATE review.audits SET status = 'not_completed', completed_at = now(), result = jsonb_build_object(
+                    'auditId', id, 'trigger', trigger, 'status', 'not_completed',
+                    'reason', $1::text, 'findings', '[]'::jsonb)
+                 WHERE status IN ('queued', 'running') AND ($2::text IS NULL OR id = $2)"
+            }
+        }
+    }
+}
+
 /// The Review engine's port.
 #[derive(Clone)]
 pub struct Review {
@@ -109,6 +136,36 @@ fn new_id(prefix: &str) -> String {
         "{prefix}-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..16]
     )
+}
+
+/// What a job that never finished says. plumb runs as one daemon on its database, so at start
+/// nobody else is working on one.
+const RESTARTED: &str = "plumb restarted before it finished";
+
+/// A lock on one text until the transaction ends. Reviews of one change store their results one
+/// after the other, so two of them never both return a finding.
+async fn hold(
+    tx: &tokio_postgres::Transaction<'_>,
+    project: &ProjectRef,
+    name: &str,
+) -> Result<(), PortError> {
+    let key = format!("{}/{}/{name}", project.organization, project.project);
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&key],
+    )
+    .await
+    .map_err(failed)?;
+    Ok(())
+}
+
+/// Leave only the findings `keep` names in a result.
+fn retain_findings(result: &mut Value, keep: &HashSet<&str>) {
+    for list in ["findings", "unplaced"] {
+        if let Some(findings) = result[list].as_array_mut() {
+            findings.retain(|f| f["id"].as_str().is_some_and(|id| keep.contains(id)));
+        }
+    }
 }
 
 fn terminal(status: &str) -> bool {
@@ -128,7 +185,7 @@ impl Review {
             archive: archive.clone(),
             model: model.clone(),
         };
-        Ok(Self {
+        let review = Self {
             inner: Arc::new(Inner {
                 store,
                 engine,
@@ -136,7 +193,50 @@ impl Review {
                 rules,
                 model,
             }),
-        })
+        };
+        review
+            .abandon(Job::Review, None, RESTARTED)
+            .await
+            .map_err(|e| e.to_string())?;
+        review
+            .abandon(Job::Audit, None, RESTARTED)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(review)
+    }
+
+    /// End one unfinished job, or all of them, as not completed (REVIEW-FAIL-LOUD). A job that
+    /// has its result keeps it.
+    async fn abandon(&self, job: Job, id: Option<&str>, reason: &str) -> Result<(), PortError> {
+        let client = self.inner.store.client().await?;
+        client
+            .execute(job.abandon(), &[&reason, &id])
+            .await
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Run a job to its end, whatever happens to it: an error and a panic both end it with a
+    /// reason, so nobody waits for a job that no longer runs.
+    async fn run(
+        &self,
+        job: Job,
+        id: String,
+        work: impl Future<Output = Result<(), PortError>> + Send + 'static,
+    ) {
+        let reason = match tokio::spawn(work).await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => format!("plumb could not finish it: {error}"),
+            Err(_) => "plumb could not finish it: an internal error, see plumbd's log".into(),
+        };
+        // The store may be what failed; give it a minute before the next start has to do this.
+        for pause in [1, 4, 15, 40] {
+            match self.abandon(job, Some(&id), &reason).await {
+                Ok(()) => return,
+                Err(error) => eprintln!("plumbd: could not end job {id} ({reason}): {error}"),
+            }
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+        }
     }
 
     async fn ledger_ids(
@@ -157,50 +257,16 @@ impl Review {
         Ok(rows.iter().map(|r| r.get(0)).collect())
     }
 
-    async fn finish_review(
-        &self,
-        project: &ProjectRef,
-        id: &str,
-        status: &str,
-        result: &Value,
-    ) -> Result<(), PortError> {
-        let client = self.inner.store.client().await?;
-        client
-            .execute(
-                "UPDATE review.reviews SET status = $3, result = $4, completed_at = now() WHERE organization = $1 AND project = $2 AND id = $5",
-                &[&project.organization, &project.project, &status, result, &id],
-            )
-            .await
-            .map_err(failed)?;
-        Ok(())
-    }
-
-    async fn run_review(
+    async fn review_job(
         &self,
         project: ProjectRef,
         id: String,
         seq: i64,
         record: RecordDigest,
         request: ReviewRequest,
-    ) {
-        if let Err(error) = self.review_job(&project, &id, seq, record, request).await {
-            let result = json!({"reviewId": id, "status": "not_completed", "reason": format!("the review failed: {error}"), "findings": []});
-            let _ = self
-                .finish_review(&project, &id, "not_completed", &result)
-                .await;
-        }
-    }
-
-    async fn review_job(
-        &self,
-        project: &ProjectRef,
-        id: &str,
-        seq: i64,
-        record: RecordDigest,
-        request: ReviewRequest,
     ) -> Result<(), PortError> {
-        let effective = self.inner.rules.effective(project, None, None).await?;
-        let prior = self.ledger_ids(project, &request.change.id, None).await?;
+        let effective = self.inner.rules.effective(&project, None, None).await?;
+        let prior = self.ledger_ids(&project, &request.change.id, None).await?;
         let change = request.change.id.clone();
         let revision = request.change.revision.clone();
         let context = request.context.clone();
@@ -210,7 +276,7 @@ impl Review {
             .engine
             .review(ReviewInputs {
                 project: project.clone(),
-                review_id: id.to_string(),
+                review_id: id.clone(),
                 request,
                 digest: record,
                 effective,
@@ -219,9 +285,13 @@ impl Review {
                 candidate: None,
             })
             .await;
-        let client = self.inner.store.client().await?;
+        // The result and everything it rests on are stored together or not at all.
+        let mut client = self.inner.store.client().await?;
+        let tx = client.transaction().await.map_err(failed)?;
+        hold(&tx, &project, &format!("change/{change}")).await?;
+        let mut returned = HashSet::new();
         for finding in &outcome.returned {
-            client
+            let inserted = tx
                 .execute(
                     "INSERT INTO review.ledger (organization, project, change_id, finding_id, revision, review_id, review_seq, finding)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
@@ -229,81 +299,83 @@ impl Review {
                 )
                 .await
                 .map_err(failed)?;
+            if inserted == 1 {
+                returned.insert(finding.id.as_str());
+            }
         }
+        // A review of another revision may have returned one while this one ran (REVIEW-NO-REPEATS).
+        let mut result = outcome.result;
+        retain_findings(&mut result, &returned);
         for produced in &outcome.produced {
-            client
-                .execute("INSERT INTO review.produced (review_id, finding_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", &[&id, produced])
+            tx.execute("INSERT INTO review.produced (review_id, finding_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", &[&id, produced])
                 .await
                 .map_err(failed)?;
         }
         for (rule, finding) in &outcome.shadow {
-            client
-                .execute(
-                    "INSERT INTO review.shadow_notes (organization, project, review_id, rule_id, finding_id) VALUES ($1, $2, $3, $4, $5)",
-                    &[&project.organization, &project.project, &id, rule, finding],
-                )
-                .await
-                .map_err(failed)?;
+            tx.execute(
+                "INSERT INTO review.shadow_notes (organization, project, review_id, rule_id, finding_id) VALUES ($1, $2, $3, $4, $5)",
+                &[&project.organization, &project.project, &id, rule, finding],
+            )
+            .await
+            .map_err(failed)?;
         }
         if let Some(explored) = &outcome.explored {
-            client
-                .execute(
-                    "INSERT INTO review.explorations (review_id, organization, project, result) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-                    &[&id, &project.organization, &project.project, explored],
-                )
-                .await
-                .map_err(failed)?;
+            tx.execute(
+                "INSERT INTO review.explorations (review_id, organization, project, result) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                &[&id, &project.organization, &project.project, explored],
+            )
+            .await
+            .map_err(failed)?;
         }
-        let status = outcome.result["status"]
-            .as_str()
-            .unwrap_or("not_completed")
-            .to_string();
-        self.finish_review(project, id, &status, &outcome.result)
-            .await?;
+        let mut audit = None;
         if let Some(area) = outcome.audit {
-            self.escalate(project, area, effective_for_audit, context)
-                .await?;
+            let window = effective_for_audit.parameters.escalation.coalesce_minutes;
+            audit = escalate(&tx, &project, &area, window)
+                .await?
+                .map(|audit| (audit, area.files));
+        }
+        let status = result["status"].as_str().unwrap_or("not_completed");
+        tx.execute(
+            "UPDATE review.reviews SET status = $2, result = $3, completed_at = now() WHERE id = $1",
+            &[&id, &status, &result],
+        )
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        drop(client);
+        if let Some((audit, files)) = audit {
+            self.start_audit(
+                project,
+                audit,
+                files,
+                effective_for_audit,
+                context,
+                "escalation",
+            );
         }
         Ok(())
     }
 
-    /// Start an area audit, or join the one already started for the same area within the
-    /// coalescing window (AUDIT-ON-ESCALATION).
-    async fn escalate(
+    fn start_audit(
         &self,
-        project: &ProjectRef,
-        area: super::engine::AreaAudit,
+        project: ProjectRef,
+        id: String,
+        files: BTreeMap<String, String>,
         effective: crate::rules::EffectiveRules,
         context: Vec<ContextItem>,
-    ) -> Result<(), PortError> {
-        let window = effective.parameters.escalation.coalesce_minutes as f64;
-        let client = self.inner.store.client().await?;
-        let recent = client
-            .query_opt(
-                "SELECT id FROM review.audits WHERE organization = $1 AND project = $2 AND area_key = $3
-                 AND created_at > now() - make_interval(mins => $4::double precision::int)",
-                &[&project.organization, &project.project, &area.key, &window],
-            )
-            .await
-            .map_err(failed)?;
-        if recent.is_some() {
-            return Ok(());
-        }
-        let id = new_id("audit");
-        client
-            .execute(
-                "INSERT INTO review.audits (id, organization, project, status, trigger, area_key) VALUES ($1, $2, $3, 'running', 'escalation', $4)",
-                &[&id, &project.organization, &project.project, &area.key],
-            )
-            .await
-            .map_err(failed)?;
+        trigger: &'static str,
+    ) {
         let this = self.clone();
-        let project = project.clone();
         tokio::spawn(async move {
-            this.audit_job(project, id, area.files, effective, context, "escalation")
-                .await
+            let work = {
+                let (this, id) = (this.clone(), id.clone());
+                async move {
+                    this.audit_job(project, id, files, effective, context, trigger)
+                        .await
+                }
+            };
+            this.run(Job::Audit, id, work).await
         });
-        Ok(())
     }
 
     async fn audit_job(
@@ -314,7 +386,7 @@ impl Review {
         effective: crate::rules::EffectiveRules,
         context: Vec<ContextItem>,
         trigger: &str,
-    ) {
+    ) -> Result<(), PortError> {
         let client = ModelClient::new(
             self.inner.model.clone(),
             project.clone(),
@@ -339,14 +411,15 @@ impl Review {
         if let Some(r) = audit.failure {
             result["reason"] = json!(r);
         }
-        if let Ok(db) = self.inner.store.client().await {
-            let _ = db
-                .execute(
-                    "UPDATE review.audits SET status = $2, result = $3, completed_at = now() WHERE id = $1",
-                    &[&id, &status, &result],
-                )
-                .await;
-        }
+        let client = self.inner.store.client().await?;
+        client
+            .execute(
+                "UPDATE review.audits SET status = $2, result = $3, completed_at = now() WHERE id = $1",
+                &[&id, &status, &result],
+            )
+            .await
+            .map_err(failed)?;
+        Ok(())
     }
 
     async fn audit_files(
@@ -403,6 +476,7 @@ impl Review {
         }
     }
 
+    /// `sql` gives a job's status, its result, and what is known of it before it has one.
     async fn wait_for(
         &self,
         sql: &str,
@@ -420,9 +494,10 @@ impl Review {
                 .ok_or(PortError::NotFound)?;
             let status: String = row.get(0);
             let result: Option<Value> = row.get(1);
+            let known: Value = row.get(2);
             drop(client);
             if terminal(&status) || Instant::now() >= deadline {
-                return Ok(result.unwrap_or_else(|| json!({"status": status})));
+                return Ok(result.unwrap_or(known));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -446,6 +521,37 @@ impl Review {
             .map(|r| json!({"kind": r.get::<_, String>(0), "message": r.get::<_, String>(1), "evidence": r.get::<_, Value>(2)}))
             .collect())
     }
+}
+
+/// Record an area audit to start, or join the one already started for the same area within the
+/// coalescing window (AUDIT-ON-ESCALATION).
+async fn escalate(
+    tx: &tokio_postgres::Transaction<'_>,
+    project: &ProjectRef,
+    area: &AreaAudit,
+    window_minutes: i64,
+) -> Result<Option<String>, PortError> {
+    hold(tx, project, &format!("area/{}", area.key)).await?;
+    let window = window_minutes as f64;
+    let recent = tx
+        .query_opt(
+            "SELECT id FROM review.audits WHERE organization = $1 AND project = $2 AND area_key = $3
+             AND created_at > now() - make_interval(mins => $4::double precision::int) LIMIT 1",
+            &[&project.organization, &project.project, &area.key, &window],
+        )
+        .await
+        .map_err(failed)?;
+    if recent.is_some() {
+        return Ok(None);
+    }
+    let id = new_id("audit");
+    tx.execute(
+        "INSERT INTO review.audits (id, organization, project, status, trigger, area_key) VALUES ($1, $2, $3, 'running', 'escalation', $4)",
+        &[&id, &project.organization, &project.project, &area.key],
+    )
+    .await
+    .map_err(failed)?;
+    Ok(Some(id))
 }
 
 #[async_trait]
@@ -527,7 +633,7 @@ impl ReviewPort for Review {
         let inserted = client
             .query_opt(
                 "INSERT INTO review.reviews (id, organization, project, change_id, revision, request_digest, status)
-                 VALUES ($1, $2, $3, $4, $5, $6, 'queued') ON CONFLICT DO NOTHING RETURNING seq",
+                 VALUES ($1, $2, $3, $4, $5, $6, 'running') ON CONFLICT DO NOTHING RETURNING seq",
                 &[&id, &project.organization, &project.project, &request.change.id, &request.change.revision, &record.0],
             )
             .await
@@ -547,16 +653,15 @@ impl ReviewPort for Review {
             });
         };
         let seq: i64 = row.get(0);
-        client
-            .execute(
-                "UPDATE review.reviews SET status = 'running' WHERE id = $1",
-                &[&id],
-            )
-            .await
-            .map_err(failed)?;
         let this = self.clone();
         let (project, job_id) = (project.clone(), id.clone());
-        tokio::spawn(async move { this.run_review(project, job_id, seq, record, request).await });
+        tokio::spawn(async move {
+            let work = {
+                let (this, id) = (this.clone(), job_id.clone());
+                async move { this.review_job(project, id, seq, record, request).await }
+            };
+            this.run(Job::Review, job_id, work).await
+        });
         Ok(Accepted {
             id,
             status: "queued".into(),
@@ -565,14 +670,14 @@ impl ReviewPort for Review {
     }
 
     async fn review(&self, project: &ProjectRef, id: &str, wait: u64) -> Result<Value, PortError> {
-        let mut result = self
-            .wait_for("SELECT status, result FROM review.reviews WHERE organization = $1 AND project = $2 AND id = $3", project, id, wait)
-            .await?;
-        if !terminal(result["status"].as_str().unwrap_or("")) {
-            result["reviewId"] = json!(id);
-            result["findings"] = json!([]);
-        }
-        Ok(result)
+        self.wait_for(
+            "SELECT status, result, jsonb_build_object('reviewId', id, 'changeId', change_id, 'revision', revision, 'status', status, 'findings', '[]'::jsonb)
+             FROM review.reviews WHERE organization = $1 AND project = $2 AND id = $3",
+            project,
+            id,
+            wait,
+        )
+        .await
     }
 
     async fn submit_audit(
@@ -592,19 +697,14 @@ impl ReviewPort for Review {
             )
             .await
             .map_err(failed)?;
-        let this = self.clone();
-        let (project, job_id) = (project.clone(), id.clone());
-        tokio::spawn(async move {
-            this.audit_job(
-                project,
-                job_id,
-                files,
-                effective,
-                request.context,
-                "request",
-            )
-            .await
-        });
+        self.start_audit(
+            project.clone(),
+            id.clone(),
+            files,
+            effective,
+            request.context,
+            "request",
+        );
         Ok(Accepted {
             id,
             status: "queued".into(),
@@ -613,14 +713,14 @@ impl ReviewPort for Review {
     }
 
     async fn audit(&self, project: &ProjectRef, id: &str, wait: u64) -> Result<Value, PortError> {
-        let mut result = self
-            .wait_for("SELECT status, result FROM review.audits WHERE organization = $1 AND project = $2 AND id = $3", project, id, wait)
-            .await?;
-        if !terminal(result["status"].as_str().unwrap_or("")) {
-            result["auditId"] = json!(id);
-            result["findings"] = json!([]);
-        }
-        Ok(result)
+        self.wait_for(
+            "SELECT status, result, jsonb_build_object('auditId', id, 'trigger', trigger, 'status', status, 'findings', '[]'::jsonb)
+             FROM review.audits WHERE organization = $1 AND project = $2 AND id = $3",
+            project,
+            id,
+            wait,
+        )
+        .await
     }
 
     async fn change(
@@ -799,7 +899,7 @@ impl ReviewPort for Review {
         let client = self.inner.store.client().await?;
         let rows = client
             .query(
-                "SELECT r.id, r.revision, r.request_digest, r.completed_at,
+                "SELECT r.id, r.revision, r.request_digest, r.status = 'completed', r.completed_at,
                         COALESCE((SELECT jsonb_agg(p.finding_id) FROM review.produced p WHERE p.review_id = r.id), '[]'::jsonb)
                  FROM review.reviews r WHERE r.organization = $1 AND r.project = $2 AND r.change_id = $3 ORDER BY r.seq",
                 &[&project.organization, &project.project, &change],
@@ -812,8 +912,9 @@ impl ReviewPort for Review {
                 review_id: r.get(0),
                 revision: r.get(1),
                 request: RecordDigest(r.get(2)),
-                completed_at: r.get(3),
-                produced: serde_json::from_value(r.get(4)).unwrap_or_default(),
+                completed: r.get(3),
+                completed_at: r.get(4),
+                produced: serde_json::from_value(r.get(5)).unwrap_or_default(),
             })
             .collect())
     }

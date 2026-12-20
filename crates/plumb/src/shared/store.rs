@@ -1,10 +1,16 @@
 //! A context's own Postgres connection pool. Each context gets the connection string of its own
 //! database role from the deployment configuration, creates its own schema, and no other.
 
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use std::time::Duration;
+
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime, Timeouts};
 use tokio_postgres::NoTls;
 
 use crate::port::PortError;
+
+/// How long a call waits for a connection before it fails. Nobody holds one connection while it
+/// waits for another, so a wait this long means the database is gone or overloaded.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The pool of one context's repository.
 #[derive(Clone)]
@@ -26,6 +32,12 @@ impl Store {
         );
         let pool = Pool::builder(manager)
             .max_size(8)
+            .runtime(Runtime::Tokio1)
+            .timeouts(Timeouts {
+                wait: Some(PATIENCE),
+                create: Some(PATIENCE),
+                recycle: Some(PATIENCE),
+            })
             .build()
             .map_err(|e| format!("store {schema}: {e}"))?;
         let store = Self { pool };

@@ -1,7 +1,8 @@
 //! The outcome recorder, the reply classifier and their repository: the only code that touches
-//! the outcomes schema. Feedback is processed in order after the call that brought it returns.
+//! the outcomes schema. Feedback is stored by the call that brings it and applied after that call
+//! returns, in order for each finding; what a failure or a restart interrupts is applied later.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -95,6 +96,39 @@ CREATE TABLE IF NOT EXISTS outcomes.human (
 );
 ";
 
+/// What version 2 of the schema adds. An event of a store older than that was applied, or lost,
+/// before plumb kept track, so it counts as processed.
+const EVENT_STATE: &str = "
+ALTER TABLE outcomes.events ADD COLUMN IF NOT EXISTS processed boolean NOT NULL DEFAULT true;
+ALTER TABLE outcomes.events ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE outcomes.events ADD COLUMN IF NOT EXISTS error text;
+CREATE INDEX IF NOT EXISTS events_open ON outcomes.events (seq) WHERE NOT processed;
+ALTER TABLE outcomes.replies ADD COLUMN IF NOT EXISTS event bigint;
+ALTER TABLE outcomes.missed ADD COLUMN IF NOT EXISTS event bigint;
+ALTER TABLE outcomes.human ADD COLUMN IF NOT EXISTS event bigint;
+CREATE UNIQUE INDEX IF NOT EXISTS replies_by_event ON outcomes.replies (event);
+CREATE UNIQUE INDEX IF NOT EXISTS missed_by_event ON outcomes.missed (event);
+CREATE UNIQUE INDEX IF NOT EXISTS human_by_event ON outcomes.human (event);
+";
+
+/// How long to wait before each further attempt at an event that failed, in seconds.
+const RETRY_AFTER: [u64; 4] = [2, 10, 60, 300];
+
+/// What applying an event came to.
+enum Applied {
+    Done,
+    /// The change's last review still runs; the event is applied again when it ends.
+    Awaits(String),
+}
+
+/// A stored event that is not applied yet.
+struct Open {
+    seq: i64,
+    project: ProjectRef,
+    event: FeedbackEvent,
+    attempts: i32,
+}
+
 const LEARNING_ROLES: [&str; 2] = ["maintainer", "member"];
 
 struct Inner {
@@ -104,6 +138,8 @@ struct Inner {
     rules: Arc<dyn RulesPort>,
     model: Arc<dyn ModelPort>,
     order: Mutex<()>,
+    /// Events that wait for a review or for their next attempt.
+    waiting: std::sync::Mutex<HashSet<i64>>,
 }
 
 #[derive(Clone)]
@@ -153,7 +189,8 @@ impl Outcomes {
     ) -> Result<Self, String> {
         let store = Store::open(url, "outcomes").await?;
         store.migrate(SCHEMA).await?;
-        Ok(Self {
+        store.migrate(EVENT_STATE).await?;
+        let outcomes = Self {
             inner: Arc::new(Inner {
                 store,
                 archive,
@@ -161,8 +198,21 @@ impl Outcomes {
                 rules,
                 model,
                 order: Mutex::new(()),
+                waiting: std::sync::Mutex::default(),
             }),
-        })
+        };
+        // What a restart interrupted.
+        outcomes.start_processing();
+        Ok(outcomes)
+    }
+
+    fn start_processing(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = this.process().await {
+                eprintln!("plumbd: outcomes could not read its events: {error}");
+            }
+        });
     }
 
     async fn set_status(
@@ -242,19 +292,129 @@ impl Outcomes {
         ))
     }
 
-    async fn process(&self, project: ProjectRef, events: Vec<FeedbackEvent>) {
+    /// Apply every open event. An event that fails waits for its next attempt, and the later
+    /// events about the same finding wait behind it.
+    async fn process(&self) -> Result<(), PortError> {
         let _turn = self.inner.order.lock().await;
-        for event in events {
-            if let Err(error) = self.apply(&project, &event).await {
-                eprintln!(
-                    "plumbd: outcomes could not apply a {} event: {error}",
-                    event.kind
-                );
+        let mut behind: HashSet<(ProjectRef, String)> = HashSet::new();
+        let mut after = 0;
+        while let Some(open) = self.next_event(after).await? {
+            after = open.seq;
+            let subject = open
+                .event
+                .finding_id
+                .clone()
+                .map(|finding| (open.project.clone(), finding));
+            if subject.as_ref().is_some_and(|s| behind.contains(s)) {
+                continue;
+            }
+            if self.is_waiting(open.seq) {
+                behind.extend(subject);
+                continue;
+            }
+            match self.apply(&open).await {
+                Ok(Applied::Done) => self.settle(open.seq, true, None).await?,
+                Ok(Applied::Awaits(review)) => {
+                    self.resume(open.seq, {
+                        let (this, project) = (self.clone(), open.project.clone());
+                        async move { this.review_ended(&project, &review).await }
+                    });
+                    behind.extend(subject);
+                }
+                Err(error) => {
+                    let pause = match &error {
+                        PortError::Failed(_) => RETRY_AFTER.get(open.attempts as usize),
+                        // Asking again cannot help an event about something plumb does not have.
+                        _ => None,
+                    };
+                    eprintln!(
+                        "plumbd: outcomes could not apply a {} event{}: {error}",
+                        open.event.kind,
+                        if pause.is_some() { " yet" } else { "" }
+                    );
+                    self.settle(open.seq, pause.is_none(), Some(&error.to_string()))
+                        .await?;
+                    if let Some(pause) = pause {
+                        let pause = std::time::Duration::from_secs(*pause);
+                        self.resume(open.seq, tokio::time::sleep(pause));
+                        behind.extend(subject);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_event(&self, after: i64) -> Result<Option<Open>, PortError> {
+        let client = self.inner.store.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT seq, organization, project, event, attempts FROM outcomes.events WHERE NOT processed AND seq > $1 ORDER BY seq LIMIT 1",
+                &[&after],
+            )
+            .await
+            .map_err(failed)?;
+        row.map(|r| {
+            Ok(Open {
+                seq: r.get(0),
+                project: ProjectRef::new(r.get::<_, &str>(1), r.get::<_, &str>(2)),
+                event: serde_json::from_value(r.get(3))
+                    .map_err(|e| PortError::Failed(format!("event {}: {e}", r.get::<_, i64>(0))))?,
+                attempts: r.get(4),
+            })
+        })
+        .transpose()
+    }
+
+    async fn settle(
+        &self,
+        seq: i64,
+        processed: bool,
+        error: Option<&str>,
+    ) -> Result<(), PortError> {
+        let client = self.inner.store.client().await?;
+        client
+            .execute(
+                "UPDATE outcomes.events SET processed = $2, attempts = attempts + 1, error = $3 WHERE seq = $1",
+                &[&seq, &processed, &error],
+            )
+            .await
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    fn is_waiting(&self, seq: i64) -> bool {
+        self.inner.waiting.lock().expect("waiting").contains(&seq)
+    }
+
+    /// Leave an event alone until `ready`, then take up the open events again.
+    fn resume(&self, seq: i64, ready: impl Future<Output = ()> + Send + 'static) {
+        self.inner.waiting.lock().expect("waiting").insert(seq);
+        let this = self.clone();
+        tokio::spawn(async move {
+            ready.await;
+            this.inner.waiting.lock().expect("waiting").remove(&seq);
+            this.start_processing();
+        });
+    }
+
+    async fn review_ended(&self, project: &ProjectRef, review: &str) {
+        loop {
+            match self.inner.review.review(project, review, 60).await {
+                Ok(result) if result["status"] == "running" || result["status"] == "queued" => {}
+                Ok(_) => return,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
             }
         }
     }
 
-    async fn apply(&self, project: &ProjectRef, event: &FeedbackEvent) -> Result<(), PortError> {
+    async fn apply(&self, open: &Open) -> Result<Applied, PortError> {
+        let Open {
+            seq,
+            project,
+            event,
+            ..
+        } = open;
         let role = event.author.as_ref().map(|a| a.role.as_str()).unwrap_or("");
         let author = event
             .author
@@ -288,29 +448,40 @@ impl Outcomes {
                     .await?;
                 let text = event.text.clone().unwrap_or_default();
                 let learns = LEARNING_ROLES.contains(&role);
-                // Outside contributors and bots are heard, never learned from (LEARN-OUTCOMES).
-                let (class, argument) = if learns {
-                    self.classify(project, &finding, &text).await?
-                } else {
-                    (String::new(), false)
-                };
+                // Stored before a model is asked what it means, so it is not lost with the answer.
                 let f = &finding.finding;
                 let client = self.inner.store.client().await?;
                 client
                     .execute(
-                        "INSERT INTO outcomes.replies (organization, project, finding_id, change_id, author, role, text, class, argument, path, category, claim, severity)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                        "INSERT INTO outcomes.replies (organization, project, finding_id, change_id, author, role, text, path, category, claim, severity, event)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (event) DO NOTHING",
                         &[
                             &project.organization, &project.project, &id, &finding.change, &author, &role, &text,
-                            &(!class.is_empty()).then_some(class.clone()), &argument,
                             &f["location"]["path"].as_str().unwrap_or(""), &f["category"].as_str().unwrap_or(""),
-                            &f["claim"].as_str().unwrap_or(""), &f["severity"].as_str().unwrap_or(""),
+                            &f["claim"].as_str().unwrap_or(""), &f["severity"].as_str().unwrap_or(""), seq,
                         ],
                     )
                     .await
                     .map_err(failed)?;
                 drop(client);
-                if learns && rejects(&class) {
+                // Outside contributors and bots are heard, never learned from (LEARN-OUTCOMES).
+                if !learns {
+                    return Ok(Applied::Done);
+                }
+                let (class, argument) = match self.reply_class(*seq).await? {
+                    Some(known) => known,
+                    None => self.classify(project, &finding, &text).await?,
+                };
+                let client = self.inner.store.client().await?;
+                client
+                    .execute(
+                        "UPDATE outcomes.replies SET class = $2, argument = $3 WHERE event = $1",
+                        &[seq, &class, &argument],
+                    )
+                    .await
+                    .map_err(failed)?;
+                drop(client);
+                if rejects(&class) {
                     let addressed = self
                         .status(project, &id)
                         .await?
@@ -331,11 +502,15 @@ impl Outcomes {
                     }
                     if argument {
                         // A dispute with an argument gets one more verification; a second is refused.
-                        let _ = self
+                        match self
                             .inner
                             .review
                             .reverify(project, &FindingId(id), &text)
-                            .await;
+                            .await
+                        {
+                            Ok(_) | Err(PortError::Refused { .. }) => {}
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
             }
@@ -372,13 +547,14 @@ impl Outcomes {
             }
             "change_closed" => {
                 let change = event.change_id.clone().unwrap_or_default();
-                self.close(
-                    project,
-                    &change,
-                    event.state.as_deref().unwrap_or("closed"),
-                    event.revision.as_deref(),
-                )
-                .await?;
+                return self
+                    .close(
+                        project,
+                        &change,
+                        event.state.as_deref().unwrap_or("closed"),
+                        event.revision.as_deref(),
+                    )
+                    .await;
             }
             "missed_defect" | "human_comment" => {
                 let location = event.location.clone().ok_or_else(|| {
@@ -393,11 +569,11 @@ impl Outcomes {
                 client
                     .execute(
                         &format!(
-                            "INSERT INTO outcomes.{table} (organization, project, change_id, revision, path, start_line, end_line) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+                            "INSERT INTO outcomes.{table} (organization, project, change_id, revision, path, start_line, end_line, event) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (event) DO NOTHING"
                         ),
                         &[
                             &project.organization, &project.project, &event.change_id.clone().unwrap_or_default(), &event.revision,
-                            &location.path, &(location.start_line as i32), &(location.end_line as i32),
+                            &location.path, &(location.start_line as i32), &(location.end_line as i32), seq,
                         ],
                     )
                     .await
@@ -405,7 +581,22 @@ impl Outcomes {
             }
             _ => {}
         }
-        Ok(())
+        Ok(Applied::Done)
+    }
+
+    /// What an earlier attempt already learned a reply means.
+    async fn reply_class(&self, event: i64) -> Result<Option<(String, bool)>, PortError> {
+        let client = self.inner.store.client().await?;
+        let row = client
+            .query_one(
+                "SELECT class, argument FROM outcomes.replies WHERE event = $1",
+                &[&event],
+            )
+            .await
+            .map_err(failed)?;
+        Ok(row
+            .get::<_, Option<String>>(0)
+            .map(|class| (class, row.get(1))))
     }
 
     async fn request(
@@ -417,17 +608,18 @@ impl Outcomes {
         serde_json::from_slice(&bytes).map_err(|e| PortError::Failed(e.to_string()))
     }
 
-    /// Derive the outcome of every finding returned for a closed change.
+    /// Derive the outcome of every finding returned for a closed change. While its last review
+    /// runs, nothing shows that a finding is gone, so a touched one stays touched until then.
     async fn close(
         &self,
         project: &ProjectRef,
         change: &str,
         state: &str,
         revision: Option<&str>,
-    ) -> Result<(), PortError> {
+    ) -> Result<Applied, PortError> {
         let revisions = self.inner.review.revisions(project, change).await?;
         let Some(last) = revisions.last() else {
-            return Ok(());
+            return Ok(Applied::Done);
         };
         let final_revision = revision
             .map(str::to_string)
@@ -488,10 +680,10 @@ impl Outcomes {
                     break;
                 }
             }
-            let still_produced = final_review.produced.contains(&id);
+            let gone = final_review.completed && !final_review.produced.contains(&id);
             let current = self.status(project, &id).await?;
             let dismissed = current.as_ref().is_some_and(|(s, _)| s == "dismissed");
-            let outcome = derive(touched_in.is_some(), still_produced, dismissed);
+            let outcome = derive(touched_in.is_some(), !gone, dismissed);
             let mut evidence = Vec::new();
             if let Some(r) = &touched_in {
                 evidence.push(OutcomeEvidence::Revision(r.clone()));
@@ -541,7 +733,10 @@ impl Outcomes {
                 .await
                 .map_err(failed)?;
         }
-        Ok(())
+        Ok(match final_review.completed_at {
+            Some(_) => Applied::Done,
+            None => Applied::Awaits(final_review.review_id),
+        })
     }
 }
 
@@ -575,19 +770,19 @@ impl OutcomesPort for Outcomes {
         record: RecordDigest,
         events: Vec<FeedbackEvent>,
     ) -> Result<(), PortError> {
-        let client = self.inner.store.client().await?;
+        let mut client = self.inner.store.client().await?;
+        let tx = client.transaction().await.map_err(failed)?;
         for event in &events {
-            client
+            tx
                 .execute(
-                    "INSERT INTO outcomes.events (organization, project, record, event) VALUES ($1, $2, $3, $4)",
+                    "INSERT INTO outcomes.events (organization, project, record, event, processed) VALUES ($1, $2, $3, $4, false)",
                     &[&project.organization, &project.project, &record.0, &serde_json::to_value(event).unwrap_or(Value::Null)],
                 )
                 .await
                 .map_err(failed)?;
         }
-        let this = self.clone();
-        let project = project.clone();
-        tokio::spawn(async move { this.process(project, events).await });
+        tx.commit().await.map_err(failed)?;
+        self.start_processing();
         Ok(())
     }
 

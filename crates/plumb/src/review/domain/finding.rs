@@ -102,14 +102,15 @@ pub struct Finding {
     pub evidence: Vec<Value>,
 }
 
-/// A finding's identity: its file, the normalized code it concerns, its category and its claim,
+/// A finding's identity: its change, its file, the normalized code it concerns, its category and
+/// its claim,
 /// so it survives line shifts and layout changes (ARCH-FINDING-IDENTITY). The code a change
 /// removes and the code it leaves are not the same place, even where they read alike.
-pub fn identity(candidate: &Candidate, content: &str) -> String {
+pub fn identity(change: &str, candidate: &Candidate, content: &str) -> String {
     let code = normalize_code(&lines(content, candidate.start_line, candidate.end_line));
     let claim = words(&candidate.claim).join(" ");
     let mut key = format!(
-        "{}\n{}\n{}\n{}",
+        "{change}\n{}\n{}\n{}\n{}",
         candidate.path, candidate.category, claim, code
     );
     if candidate.side() == Side::Base {
@@ -223,12 +224,14 @@ mod tests {
         let a = "x\ny\n    let a = b;\n";
         let b = "new\nx\ny\n        let a =  b;\n";
         let mut c = candidate("f.rs", 3, "unwraps b");
-        let first = identity(&c, a);
+        let first = identity("c-1", &c, a);
         c.start_line = 4;
         c.end_line = 4;
-        assert_eq!(first, identity(&c, b));
+        assert_eq!(first, identity("c-1", &c, b));
+        // Feedback names a finding by its identity alone, so it must name one change's finding.
+        assert_ne!(first, identity("c-2", &c, b));
         c.claim = "something else".into();
-        assert_ne!(first, identity(&c, b));
+        assert_ne!(first, identity("c-1", &c, b));
     }
 
     #[test]

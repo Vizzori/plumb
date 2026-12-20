@@ -1,6 +1,6 @@
 //! How an outcome follows from facts (LEARN-OUTCOMES, Q7): touched when a later revision changed
-//! the finding's lines, confirmed addressed when it was touched and the final revision's review no
-//! longer produces it, dismissed when a maintainer or member rejected it, unanswered otherwise.
+//! the finding's lines, confirmed addressed when it was touched and the final revision's review
+//! completed without it, dismissed when a maintainer or member rejected it, unanswered otherwise.
 
 use super::OutcomeKind;
 
