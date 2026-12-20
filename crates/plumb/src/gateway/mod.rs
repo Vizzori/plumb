@@ -152,6 +152,11 @@ pub enum ModelError {
     /// for an answer that found nothing.
     #[error("the {step} model's answer cannot be used: {cause}")]
     Unreadable { step: &'static str, cause: String },
+    /// The job's spend is limited, and nobody could tell when it reaches the limit.
+    #[error(
+        "limits.maxUsd is set, and the deployment configuration has no price for the model {0}"
+    )]
+    PriceUnknown(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -168,6 +173,7 @@ impl ModelError {
             Self::NoPayingTeam(_) => "paying_team_unknown".into(),
             Self::Unreachable(_) => "sluice_unreachable".into(),
             Self::Unreadable { .. } => "answer_unreadable".into(),
+            Self::PriceUnknown(_) => "model_price_unknown".into(),
             Self::Failed(_) => "model_access_failed".into(),
         }
     }

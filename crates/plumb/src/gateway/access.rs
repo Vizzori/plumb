@@ -53,6 +53,22 @@ CREATE INDEX IF NOT EXISTS calls_by_request ON gateway.calls (organization, proj
 /// reads is in the Messages format, so a profile that names another one is refused.
 const FORMATS: [(&str, &str); 1] = [("messages", "/v1/messages")];
 
+/// The longest a model may take to answer. A job without a wall clock limit also waits no longer
+/// than this when sluice asks it to.
+const PATIENCE: Duration = Duration::from_secs(300);
+
+/// How long to wait before the next attempt: longer after each one, and never shorter than
+/// sluice asks for.
+fn pause(attempt: u32, status: Option<u16>, retry_after: Option<u64>) -> Duration {
+    let own = Duration::from_millis(250 << (attempt - 1).min(7));
+    let asked = match (retry_after, status) {
+        (Some(seconds), _) => Duration::from_secs(seconds),
+        (None, Some(429)) => Duration::from_secs(1),
+        (None, _) => Duration::ZERO,
+    };
+    own.max(asked)
+}
+
 /// A connection profile resolved at start: its format and an HTTPS client that presents the
 /// edge's client certificate. Deliberately not `Debug`: it holds the certificate.
 struct Route {
@@ -112,7 +128,7 @@ impl ModelAccess {
                         .add_root_certificate(root)
                         .identity(identity)
                         .no_proxy()
-                        .timeout(Duration::from_secs(300))
+                        .timeout(PATIENCE)
                         .build()
                         .map_err(|e| format!("connection profile {name}: {e}"))?,
                 )
@@ -171,6 +187,14 @@ impl ModelAccess {
             return Some(Limit::WallClock);
         }
         None
+    }
+
+    /// How long the job may still run, where its wall clock is limited.
+    fn remaining(&self, job: &str, limits: &JobLimits) -> Option<Duration> {
+        let max = Duration::from_secs(limits.max_wall_seconds?);
+        let jobs = self.jobs.lock().expect("jobs");
+        let started = jobs.get(job).and_then(|usage| usage.started);
+        Some(started.map_or(max, |at| max.saturating_sub(at.elapsed())))
     }
 
     fn spend(&self, job: &str, tokens: u64, usd: f64) {
@@ -370,6 +394,9 @@ impl ModelPort for ModelAccess {
             });
         }
 
+        if limits.max_usd.is_some() && !self.prices.contains_key(&model) {
+            return Err(ModelError::PriceUnknown(model));
+        }
         let attempts = limits.retry_attempts.max(1);
         let mut attempt = 0;
         loop {
@@ -389,8 +416,11 @@ impl ModelPort for ModelAccess {
                 .await?;
                 return Err(ModelError::LimitReached(limit));
             }
+            let remaining = self.remaining(&job, &limits);
+            let patience = remaining.map_or(PATIENCE, |left| left.min(PATIENCE));
             let call = client
                 .post(format!("{}{path}", self.edge))
+                .timeout(patience)
                 .header("content-type", "application/json")
                 .header("Sluice-Team", &team)
                 .header("anthropic-version", "2023-06-01")
@@ -432,8 +462,11 @@ impl ModelPort for ModelAccess {
                         false,
                     )
                     .await?;
-                    if attempt < attempts {
-                        tokio::time::sleep(Duration::from_millis(250 * (1 << (attempt - 1)))).await;
+                    // A job whose time ran out meanwhile ends at its limit, not at sluice.
+                    let left = self.remaining(&job, &limits);
+                    if attempt < attempts || left == Some(Duration::ZERO) {
+                        let wait = pause(attempt, None, None);
+                        tokio::time::sleep(left.map_or(wait, |left| wait.min(left))).await;
                         continue;
                     }
                     return Err(ModelError::Unreachable(cause.to_string()));
@@ -488,13 +521,20 @@ impl ModelPort for ModelAccess {
             .await?;
             let retryable = status == 429 || status >= 500;
             if retryable && attempt < attempts {
-                let wait = if status == 429 {
-                    Duration::from_secs(retry_after.unwrap_or(1))
-                } else {
-                    Duration::from_millis(250 * (1 << (attempt - 1)))
-                };
-                tokio::time::sleep(wait).await;
-                continue;
+                let wait = pause(attempt, Some(status), retry_after);
+                let left = self.remaining(&job, &limits).unwrap_or(PATIENCE);
+                if retry_after.is_none() || wait < left {
+                    tokio::time::sleep(wait.min(left)).await;
+                    continue;
+                }
+                return Err(ModelError::Sluice {
+                    status,
+                    code,
+                    cause: format!(
+                        "{cause}; it asks to wait {} seconds, longer than plumb may",
+                        wait.as_secs()
+                    ),
+                });
             }
             return Err(ModelError::Sluice {
                 status,
@@ -528,5 +568,21 @@ impl ModelPort for ModelAccess {
                 }
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retry_waits_longer_each_time_and_never_less_than_asked() {
+        let seconds = Duration::from_secs;
+        assert_eq!(pause(1, Some(503), None), Duration::from_millis(250));
+        assert_eq!(pause(3, Some(503), None), seconds(1));
+        assert_eq!(pause(1, Some(429), None), seconds(1));
+        assert_eq!(pause(1, Some(503), Some(7)), seconds(7));
+        assert_eq!(pause(6, Some(429), Some(2)), seconds(8));
+        assert_eq!(pause(400, Some(503), None), seconds(32));
     }
 }

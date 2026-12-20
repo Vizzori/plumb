@@ -10,6 +10,7 @@ mod harness;
 
 mod answers;
 mod learning;
+mod limits;
 mod outcomes;
 mod restarts;
 mod settings;
